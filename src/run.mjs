@@ -10,6 +10,7 @@ import { WORK_REPORT, REVIEW, ANSWERS } from './schemas.mjs';
 import { needsHuman, describeModes } from './modes.mjs';
 import * as memory from './memory.mjs';
 import { commitAll } from './git.mjs';
+import { pendingControl } from './control.mjs';
 
 /** The run cannot continue right now, but nothing is lost: `harness resume` picks it up. */
 export class PauseRun extends Error {}
@@ -18,14 +19,23 @@ const LIMIT_PATTERN = /(usage|session|weekly|rate)[ -]limit|hit your limit|quota
 const MAX_QUESTION_ROUNDS = 2;
 
 const DEFAULT_OPTIONS = {
-  stepTimeoutMin: 120,
-  surveyTimeoutMin: 240,
+  stepTimeoutMin: 20,
+  surveyTimeoutMin: 10,
   reviewRounds: 2,
   verifyLoops: 3,
   codeReviewRounds: 2,
   intakeRounds: 3,
-  surveyRounds: 2,
-  maxAreas: 16,
+  surveyRounds: 1,
+  maxAreas: 4,
+  maxTurns: 40,
+  surveyMaxTurns: 24,
+  decisionMaxTurns: 16,
+  maxContextTokens: 120000,
+  maxOutputTokens: 24000,
+  maxRunCostUsd: 30,
+  maxRunMinutes: 90,
+  allowSubagents: false,
+  redesign: false,
   staggerMs: 4000,
   quiet: false,
 };
@@ -49,6 +59,29 @@ export class Run {
     this.gitLock = new Mutex();
     this.portCounter = 0;
     this.docsDir = state.data.docsDir;
+    this.controller = new AbortController();
+    this.started = Date.now();
+    this.startCost = state.totals().costUsd;
+  }
+
+  checkControl() {
+    if (this.controller.signal.aborted) throw new PauseRun(String(this.controller.signal.reason));
+    if (pendingControl(this.state).length) {
+      this.controller.abort('Owner instruction received');
+      throw new PauseRun('Owner instruction received');
+    }
+    if (this.options.maxRunCostUsd && this.state.totals().costUsd - this.startCost >= this.options.maxRunCostUsd) {
+      this.controller.abort('Execution cost budget reached. Progress is saved; resume when ready.');
+      throw new PauseRun(String(this.controller.signal.reason));
+    }
+    if (this.options.maxRunMinutes && Date.now() - this.started >= this.options.maxRunMinutes * 60000) {
+      this.controller.abort('Run time budget reached. Progress is saved; resume when ready.');
+      throw new PauseRun(String(this.controller.signal.reason));
+    }
+  }
+
+  checkpointFile(id) {
+    return path.join(this.state.dir, 'checkpoints', `${id.replace(/[^a-zA-Z0-9._-]+/g, '_')}.md`);
   }
 
   /** Path of a team document, relative to the product folder (this is what agents are told). */
@@ -90,6 +123,23 @@ export class Run {
       lines.push('- Your shell starts in your role folder, not the product folder. Use absolute paths under the product folder for everything you read or write.');
     }
     lines.push('', '## What the owner asked for', this.state.data.request.trim());
+    if (this.state.data.instructions?.length) {
+      lines.push('', '## Latest owner instructions (take precedence over the original scope)',
+        ...this.state.data.instructions.map((c) => `- ${c.message}`));
+    }
+    const previous = this.state.step(spec.id)?.report ?? (spec.resumeFrom && this.state.step(spec.resumeFrom)?.report);
+    if (previous) lines.push('', '## Previous handoff', truncate(JSON.stringify(previous), 6000));
+    const lastText = this.state.step(spec.id)?.lastText;
+    if (lastText) lines.push('', '## Last recorded progress (verify against the files)', lastText);
+    const checkpoint = this.checkpointFile(spec.id);
+    lines.push('', '## Work discipline',
+      'First inspect existing deliverables, relevant git changes, and the checkpoint below if it exists. Reuse verified work; finish only what is missing. Never recreate an artifact just because this is a new session.',
+      'Answer the specific assignment. Search for symbols and read targeted ranges; do not dump directories, whole large files, generated assets, lockfiles, vendor code, or full logs into context. Start with a representative example and expand only for a concrete unanswered question.',
+      'Keep handoffs concise: decisions, file/symbol references, verification results, and remaining work. Do not copy source code into reports. Read only relevant sections of listed documents. Do not run unrelated audits, research, redesigns or tests.',
+      'Stop when the assignment and its relevant checks are complete. Additional polish or unrelated defects go in the handoff, not another work loop.',
+      this.options.allowSubagents ? 'Delegate only a narrow, independent question; require a short answer.' : 'The harness assigns specialists. Do not spawn nested agents or invoke another model CLI.',
+      spec.kind === 'decision' ? 'Return a concise decision; do not create checkpoints or edit files.' : `Checkpoint: ${checkpoint}. Update this short file after each meaningful milestone (at least every five tool calls): completed work, exact files, checks already run and results, remaining work, next action. Keep it under 40 lines. Write partial deliverables early so an interruption loses no completed work.`,
+      `This assignment has a bounded execution window (at most ${spec.id.startsWith('survey.') ? this.options.surveyTimeoutMin : this.options.stepTimeoutMin} minutes). Prefer a useful, accurate scoped result over exhaustive coverage. Mark unknowns explicitly.`);
 
     if (this.hasKnowledge() && !spec.skipKnowledge) {
       lines.push(
@@ -119,6 +169,8 @@ export class Run {
         'Finish with your report in the required format, as described in the team handbook: what you did, the files you wrote, what you verified and how, findings, lessons, and what the next person needs to know.',
       );
     }
+    lines.push('', '## Scope boundary (applies to broad role and skill checklists)',
+      'Scale each checklist to this request. An unchanged subsystem needs a reference, not a new document or audit. Do not add requirements, infrastructure, features, or launch work that the owner did not request. Reuse existing documents and checks, updating only affected sections. For research, answer at most three decision-relevant questions and stop when evidence is sufficient. Keep each planning document under 1000 words unless precise contracts genuinely require more.');
     return lines.join('\n');
   }
 
@@ -127,9 +179,16 @@ export class Run {
   async invoke(spec, role, engine, prompt, { resume, cwd, port, attempt }) {
     const stepId = spec.id;
     const logFile = this.state.logFile(attempt ? `${stepId}.retry${attempt}` : stepId);
+    this.state.setStep(stepId, { activeLog: path.basename(logFile), activeLogOffset: fs.existsSync(logFile) ? fs.statSync(logFile).size : 0, steeringPending: false });
     const tag = c.dim(`[${role.id}]`);
     const onActivity = this.options.quiet ? undefined : (line) => console.log(`${tag} ${c.dim(line)}`);
-    const timeoutMs = (spec.timeoutMin ?? this.options.stepTimeoutMin) * 60_000;
+    const timeoutMs = Math.min(spec.timeoutMin ?? this.options.stepTimeoutMin, this.options.stepTimeoutMin) * 60_000;
+    const onProgress = (progress) => {
+      if (progress.sessionId) {
+        this.state.setStep(spec.id, { sessionId: progress.sessionId, contextTokens: progress.contextTokens, turns: progress.turns, usage: progress.usage, ...(progress.lastText ? { lastText: progress.lastText } : {}) });
+        if (engine.kind === 'claude') this.state.recordSession(progress.sessionId, progress);
+      }
+    };
     const schema = spec.schema ?? WORK_REPORT;
     // Credentials and git push only reach the approved deploy step.
     const baseEnv = agentEnv({ goliveUnlocked: Boolean(spec.goliveUnlocked) });
@@ -158,8 +217,9 @@ export class Run {
       });
       const settingsFile = path.join(this.state.dir, 'settings', `${stepId.replace(/[^a-zA-Z0-9._-]+/g, '_')}.json`);
       writeJson(settingsFile, perms.settings);
-      return this.claudeSlots.run(() =>
-        runClaude({
+      return this.claudeSlots.run(() => {
+        this.checkControl();
+        return runClaude({
           prompt,
           cwd,
           model: engine.model,
@@ -176,14 +236,21 @@ export class Run {
           logFile,
           onActivity,
           timeoutMs,
-        }),
-      );
+          signal: this.controller.signal,
+          onProgress,
+          maxTurns: spec.kind === 'decision' ? this.options.decisionMaxTurns : (spec.id.startsWith('survey.') ? this.options.surveyMaxTurns : this.options.maxTurns),
+          maxContextTokens: this.options.maxContextTokens,
+          maxOutputTokens: this.options.maxOutputTokens,
+          allowSubagents: this.options.allowSubagents,
+        });
+      });
     }
 
     const perms = codexPermissions({ access: this.modes.access, write: spec.kind !== 'decision' });
     const schemaFile = writeSchemaFile(path.join(this.state.dir, 'schemas'), spec.schemaName ?? (spec.schema ? stepId.replace(/[^a-zA-Z0-9]+/g, '_') : 'work_report'), schema);
-    return this.codexSlots.run(() =>
-      runCodex({
+    return this.codexSlots.run(() => {
+      this.checkControl();
+      return runCodex({
         prompt,
         roleDir: codexRoleDir(role.id),
         projectDir: this.projectDir,
@@ -198,14 +265,22 @@ export class Run {
         logFile,
         onActivity,
         timeoutMs,
-      }),
-    );
+        signal: this.controller.signal,
+        onProgress,
+      });
+    });
   }
 
   /** Run one step to a structured result, with one retry and the question-answer loop. */
   async exec(spec) { // synup-ignore: method name, not eval/exec
+    this.checkControl();
     const done = this.state.step(spec.id);
-    if (done?.status === 'done') return done.report;
+    if (done?.status === 'done') {
+      const missing = (spec.deliver ?? []).map((p) => p.split(' ')[0])
+        .filter((p) => !p.includes('<') && !fs.existsSync(this.abs(p)));
+      if (!missing.length) return done.report;
+      this.log(`Repairing missing deliverables for ${spec.id}: ${missing.join(', ')}`);
+    }
 
     const role = getRole(this.team, spec.role);
     const engine = resolveEngine(this.team, role, this.modes);
@@ -217,10 +292,10 @@ export class Run {
 
     let resume = null;
     if (done?.sessionId && done.engine === engine.kind) resume = done.sessionId; // interrupted step: pick the session back up
-    else if (spec.resumeFrom) {
-      const prev = this.state.step(spec.resumeFrom);
-      if (prev?.sessionId && prev.engine === engine.kind) resume = prev.sessionId;
-    }
+    // New assignments use the previous short report and files, not a growing transcript.
+    // Interrupted assignments resume only while the saved context remains bounded.
+    if (resume && this.options.maxContextTokens && (done.contextTokens ?? this.state.data.sessions?.[resume]?.contextTokens ?? 0) >= this.options.maxContextTokens * 0.8) resume = null;
+    fs.mkdirSync(path.dirname(this.checkpointFile(spec.id)), { recursive: true });
     this.state.setStep(spec.id, { status: 'running', role: role.id, title: spec.title, engine: engine.kind, startedAt: new Date().toISOString() });
 
     let prompt = this.buildPrompt(spec, role, engine, cwd, port);
@@ -229,22 +304,41 @@ export class Run {
     }
 
     let res;
-    let cost = 0;
+    let cost = done?.costUsd ?? 0;
+    let elapsed = done?.durationMs ?? 0;
     let questionRounds = 0;
     for (let attempt = 0; ; attempt++) {
+      this.state.setStep(spec.id, { invocations: (this.state.step(spec.id)?.invocations ?? 0) + 1 });
+      const sessionCosts = Object.fromEntries(Object.entries(this.state.data.sessions ?? {}).map(([id, s]) => [id, s.costUsd ?? 0]));
       res = await this.invoke(spec, role, engine, prompt, { resume, cwd, port, attempt });
-      cost += res.costUsd ?? 0;
+      if (engine.kind === 'claude' && res.sessionId && res.costUsd !== undefined) {
+        const previousCost = sessionCosts[res.sessionId] ?? 0;
+        // onProgress may already have persisted the cumulative session total.
+        this.state.recordSession(res.sessionId, { costUsd: res.costUsd, contextTokens: res.contextTokens });
+        cost += Math.max(0, res.costUsd - previousCost);
+      } else cost += res.costUsd ?? 0;
       if (res.sessionId) this.state.setStep(spec.id, { sessionId: res.sessionId });
+      this.state.setStep(spec.id, { durationMs: elapsed + Date.now() - started, costUsd: cost, lastText: truncate(res.text, 2500) });
+
+      if (pendingControl(this.state).length && !this.controller.signal.aborted) this.controller.abort('Owner instruction received');
+      if (res.paused || this.controller.signal.aborted) {
+        if (res.structured) this.state.setStep(spec.id, { report: res.structured });
+        this.state.setStep(spec.id, { status: 'paused', steeringPending: pendingControl(this.state).some((c) => c.kind === 'steer'), error: res.error ?? String(this.controller.signal.reason) });
+        if (!this.controller.signal.aborted) this.controller.abort(res.error);
+        throw new PauseRun(res.error ?? String(this.controller.signal.reason));
+      }
 
       if (!res.ok || !res.structured) {
         const error = res.error ?? 'the agent finished without the required report';
         if (LIMIT_PATTERN.test(error)) {
           this.state.setStep(spec.id, { status: 'paused', error });
+          this.controller.abort(`${role.title} hit a usage or rate limit`);
           throw new PauseRun(`${role.title} hit a usage or rate limit: ${truncate(error, 200)}`);
         }
         if (attempt >= 1) {
           this.state.setStep(spec.id, { status: 'failed', error, durationMs: Date.now() - started, costUsd: cost });
           fail(`${label} — ${truncate(error, 200)}`);
+          this.controller.abort(`Step ${spec.id} failed`);
           throw new HarnessError(`Step "${spec.id}" failed: ${error}\nTranscript: ${this.state.logFile(spec.id)}`);
         }
         warn(`${role.title}: ${truncate(error, 160)} — retrying once`);
@@ -269,7 +363,12 @@ export class Run {
     }
 
     const report = res.structured;
-    const durationMs = Date.now() - started;
+    const durationMs = elapsed + Date.now() - started;
+    if (spec.kind !== 'decision' && report.status !== 'done') {
+      this.state.setStep(spec.id, { status: 'paused', report, durationMs, costUsd: cost });
+      this.controller.abort(`${role.title}: ${report.handoff || report.summary || 'Assignment incomplete'}`);
+      throw new PauseRun(`${role.title}: ${report.handoff || report.summary || 'Assignment incomplete'}`);
+    }
     this.state.setStep(spec.id, {
       status: 'done',
       report,

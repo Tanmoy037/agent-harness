@@ -85,3 +85,14 @@ If a tool your skill expects is missing, use an equivalent that is available or 
 ## The bar
 
 Finish the job you were given, verify it, and say plainly what happened. A report that says "the tests fail in two places and here is why" is useful; one that hides it costs the team a verification round. Do not pad, do not flatter, and do not present a guess as a fact. Good work here is specific to this product and this owner: if what you produced could be dropped unchanged into any other project, it is not finished.
+
+
+## Scope, efficiency, and continuation
+
+Role descriptions and skills describe capabilities, not a mandatory checklist for every assignment. The assignment's scope and execution budget determine which parts apply. Use only the skills needed to answer a concrete question or deliver the requested change. Do not launch nested agents unless the assignment explicitly enables them.
+
+Start by checking existing deliverables, the saved checkpoint, and relevant git changes. Reuse completed work and existing decisions. New sessions must continue from files rather than repeat research, design, or implementation. Keep checkpoints short and update them after meaningful milestones, including checks already run and the exact next action.
+
+For existing products, preserve the design language, architecture, deployment and unrelated features unless the request requires changing them. Survey only enough to locate and understand the affected behavior. Use targeted searches and source ranges; never read a repository line by line or dump large generated files. Trust a teammate's cited finding unless it conflicts with evidence or leaves a critical question unanswered.
+
+Keep planning and handoffs concise. Verify the change and the regressions it can cause; do not repeat an unchanged full audit or suite in every role. An unresolved uncertainty is recorded honestly, not used to expand scope indefinitely. Stop when the requested outcome and its checks are satisfied. A budget or interruption is a checkpoint, never permission to mark incomplete work done.

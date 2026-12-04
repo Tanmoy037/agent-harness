@@ -14,7 +14,7 @@ import * as memory from '../memory.mjs';
  * area in parallel, platform, QA and security map how it is deployed, tested and secured,
  * and the principal assembles a navigable knowledge base. Every later agent starts from
  * that map instead of rediscovering the codebase. The director is briefed last and can send
- * the engineers back for more depth. There is no time pressure in this phase.
+ * the engineers back for more depth. Depth is bounded by the questions needed for the requested change.
  */
 
 const AREA_ID = /^[a-z0-9][a-z0-9-]{0,40}$/;
@@ -38,7 +38,7 @@ function validateAreas(areas, { allowEmpty }) {
   return problems;
 }
 
-const AREA_TEMPLATE = `Use these sections, and write "Not determined" rather than guessing:
+const AREA_TEMPLATE = `Use these sections only where relevant; one or two sentences or a source link per section is usually enough. Write "Not determined" rather than guessing:
 
 1. **Purpose**: what this area does for the product and who or what depends on it.
 2. **Map**: the important folders and files, with one line each on what lives there. Name the entry points (mains, routes, handlers, jobs, public APIs).
@@ -110,7 +110,7 @@ Changed files${refresh.total > refresh.changed.length ? ` (first ${refresh.chang
 ${refresh.changed.map((f) => `- ${f}`).join('\n')}`
       : `Before anyone plans or builds, the team must understand this existing product. Start from the census in ${K('inventory.md')}, then explore the repository yourself: the top-level layout, build manifests, READMEs and existing documentation, and enough of each major folder to understand what it is.
 
-Divide the codebase into at most ${options.maxAreas} areas that a staff engineer can each survey independently. Cut along real boundaries (services, applications, layers, bounded contexts, shared libraries, infrastructure), not alphabetically. Every substantial part of the repository must belong to an area. Mark an area "deep" when the owner's request is likely to touch it or everything depends on it, and "overview" when the team only needs to know what it is and where its boundary lies. For a very large repository, prefer more depth where the request lands and honest overviews elsewhere over shallow coverage of everything.
+Divide the codebase into at most ${options.maxAreas} areas that a staff engineer can each survey independently. Cut along real boundaries (services, applications, layers, bounded contexts, shared libraries, infrastructure), not alphabetically. List other areas briefly in system-overview.md; assign surveyors only where the request needs an answer. A small repository normally needs one area, not the maximum. Mark an area "deep" only when the requested change needs its implementation details, and "overview" when the team only needs to know what it is and where its boundary lies. For a very large repository, prefer more depth where the request lands and honest overviews elsewhere over shallow coverage of everything.
 
 Write two files:
 - ${K('areas.json')}: a JSON array of \`{ "id", "name", "paths": [folders or globs], "depth": "deep" | "overview", "focus": "the questions the surveyor must answer" }\`. Ids are lowercase with dashes.
@@ -126,7 +126,8 @@ Where a language, framework or build system is unfamiliar or obsolete, look it u
     if (areas === null) throw new HarnessError(`The principal engineer did not write ${path.relative(run.projectDir, file)}`);
     const problems = validateAreas(areas, { allowEmpty });
     if (problems.length) throw new HarnessError(`${path.relative(run.projectDir, file)} is invalid: ${problems.join('; ')}`);
-    return areas.slice(0, options.maxAreas);
+    if (areas.length > options.maxAreas) throw new HarnessError(`${path.relative(run.projectDir, file)} lists ${areas.length} areas; limit is ${options.maxAreas}. Narrow the plan or raise maxAreas; no areas have been silently discarded.`);
+    return areas;
   };
 
   let areas = state.get('survey.areas.r1') ?? loadAreas(areasFile, Boolean(refresh));
@@ -145,7 +146,7 @@ Where a language, framework or build system is unfamiliar or obsolete, look it u
             skipKnowledge: true,
             task: `Work out, from the repository, how this existing product gets from source to production, and write it down so nobody on the team has to rediscover it.
 
-Cover: where it is deployed (clouds, platforms, regions, clusters) and the evidence for each claim; environments and how they differ; the CI/CD pipelines stage by stage; how it is built and packaged (containers, artefacts, versions); infrastructure as code and what it manages; runtime configuration and where each setting comes from; how secrets are supplied (names and mechanisms only, never values); databases and other managed services and how schema changes are applied; observability (logs, metrics, traces, alerts); release, rollback and feature-flag practice; and what a new change must do to ship safely.
+Keep the map under 500 words, with source references. Do not research alternative platforms. Cover only what exists: where it is deployed (clouds, platforms, regions, clusters) and the evidence for each claim; environments and how they differ; the CI/CD pipelines stage by stage; how it is built and packaged (containers, artefacts, versions); infrastructure as code and what it manages; runtime configuration and where each setting comes from; how secrets are supplied (names and mechanisms only, never values); databases and other managed services and how schema changes are applied; observability (logs, metrics, traces, alerts); release, rollback and feature-flag practice; and what a new change must do to ship safely.
 
 You are reading, not changing: do not run anything that touches real infrastructure, and do not print secret values. Where the repository does not say, write "Not determined from the repository" and list it as a question for the owner. Look up any deployment technology you do not know.`,
             readFirst: [K('inventory.md'), K('system-overview.md')],
@@ -160,7 +161,7 @@ You are reading, not changing: do not run anything that touches real infrastruct
             skipKnowledge: true,
             task: `Work out how quality is assured in this existing product today and write it down for the team.
 
-Cover: the test suites that exist, by level and by area, and roughly how much each protects; the exact commands to run them, and which you ran and what happened; test data, fixtures and environments; what CI runs and what gates a merge; the main user-facing flows of the product as far as you can reconstruct them from routes, screens and tests; areas with little or no protection where a change is risky; flaky or disabled tests; and how a new feature should be tested here to match existing practice.`,
+Keep the map under 500 words. Inspect test configuration and one representative test per relevant level; do not rerun suites already reported by another surveyor. Cover: the test suites that exist, by level and by area, and roughly how much each protects; the exact commands to run them, and which you ran and what happened; test data, fixtures and environments; what CI runs and what gates a merge; the main user-facing flows of the product as far as you can reconstruct them from routes, screens and tests; areas with little or no protection where a change is risky; flaky or disabled tests; and how a new feature should be tested here to match existing practice.`,
             readFirst: [K('inventory.md'), K('system-overview.md')],
             deliver: [K('testing.md')],
           }),
@@ -173,7 +174,7 @@ Cover: the test suites that exist, by level and by area, and roughly how much ea
             skipKnowledge: true,
             task: `Establish the security baseline of this existing product so later changes can be judged against it. This is a map, not a full audit.
 
-Cover: how users and services authenticate; how authorisation is decided and where it is enforced; trust boundaries and the entry points that cross them; where sensitive data lives and how it is protected; how secrets are handled (mechanisms and names only, never values); dependency and supply-chain posture; existing security tooling in CI; and the conventions a change must follow to stay inside the model. Record obvious weaknesses you notice as findings with their location, but do not go hunting yet.`,
+Keep the map under 500 words; inspect entry points and policy definitions, not every endpoint. Cover: how users and services authenticate; how authorisation is decided and where it is enforced; trust boundaries and the entry points that cross them; where sensitive data lives and how it is protected; how secrets are handled (mechanisms and names only, never values); dependency and supply-chain posture; existing security tooling in CI; and the conventions a change must follow to stay inside the model. Record obvious weaknesses you notice as findings with their location, but do not go hunting yet.`,
             readFirst: [K('inventory.md'), K('system-overview.md')],
             deliver: [K('security-baseline.md')],
           }),
@@ -194,10 +195,10 @@ Cover: how users and services authenticate; how authorisation is decided and whe
 
 Area: ${area.name}
 Paths: ${area.paths.join(', ')}
-Depth: ${area.depth === 'overview' ? 'overview (what it is, its boundary and interfaces, how to build and test it; do not trace every flow)' : 'deep (a newcomer should be able to make a correct change here using only your document)'}
-Find out: ${area.focus || 'everything a teammate needs to work here safely'}
+Depth: ${area.depth === 'overview' ? 'overview (what it is, its boundary and interfaces, how to build and test it; do not trace every flow)' : 'deep (trace the specific flow needed for the requested change; link to code for details)'}
+Find out: ${area.focus || 'entry points, boundaries, conventions and the relevant change location'}
 
-Read the code, not just its names. Start from entry points and follow the real flows. Run the build and tests for this area if you can do so safely and locally, and record what happened. When you meet a language, framework, protocol or tool you do not know well, especially an old one, stop and research it on the web until you can explain how it is used here, and cite what you read. Take the time the area needs; a wrong map is worse than a slow one. You may use subagents to read large subtrees in parallel, but you are responsible for checking what they report.
+Read the code, not just its names. Start from entry points and follow the real flows. Run the build and tests for this area if you can do so safely and locally, and record what happened. When you meet a language, framework, protocol or tool you do not know well, especially an old one, stop and research it on the web until you can explain how it is used here, and cite what you read. Stop once the focus questions are answered. Start with at most 8 relevant files and one representative flow; read more only to resolve a specific correctness question. Do not inspect generated or vendored code. Do not run a full test suite merely to document its command. Do not launch subagents. Keep this document under 700 words; overview areas under 250 words. Unknowns outside the request are acceptable and must not trigger another survey.
 
 Do not change product code. Write only your knowledge document.
 
@@ -218,7 +219,7 @@ ${AREA_TEMPLATE}`,
       timeoutMin,
       skipKnowledge: true,
       resumeFrom: 'survey.plan',
-      task: `The surveys are in. Read every document under ${K('areas/')} together with ${K('deployment.md')}, ${K('testing.md')} and ${K('security-baseline.md')} where they exist, check the claims that matter against the code, and resolve contradictions between surveyors by reading the code yourself.
+      task: `The surveys are in. Read the summaries and interfaces in the area documents, together with ${K('deployment.md')}, ${K('testing.md')} and ${K('security-baseline.md')} where they exist, Trust cited findings unless they conflict or leave a request-critical question unanswered. Read only the exact code needed to resolve such a question. Do not repeat the survey. Keep CODEBASE.md under 1000 words and INDEX.md under 100 lines.
 
 Then write or update:
 - ${K('CODEBASE.md')}: the system map. What the product is; the architecture as it really is (with a diagram in text); every area with a paragraph and a link to its document; how a request or job flows across areas; shared data and cross-cutting mechanisms (auth, configuration, logging, errors, feature flags); how to build, run and test the whole thing; the technology stack with versions and age; a glossary of the product's own terms; the known risk zones; and open questions for the owner.

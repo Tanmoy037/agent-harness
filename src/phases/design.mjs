@@ -28,12 +28,33 @@ export async function design(run) {
   const knowledge = run.hasKnowledge() ? [run.doc('knowledge/INDEX.md')] : [];
   const library = memory.designLibrary({ limit: 40 });
 
+  // Existing products retain their design language. Specialists design the delta.
+  // A deliberate --redesign opts back into visual direction exploration.
+  if (state.data.existing && !run.options.redesign && !state.step('design.directions.r1')) {
+    await run.work({
+      id: 'design.ux', role: 'ux-designer', title: 'Design the requested experience changes',
+      task: `Inspect the existing affected screens and relevant components. Reuse the product's flows and visual language. Describe only the requested changes, with acceptance criteria, content, empty/error states and accessibility. Update ${D('ux.md')} and ${D('screens.md')} in place. Do not research competitors or redesign unrelated screens.`,
+      readFirst: [...context, ...knowledge], deliver: [D('ux.md'), D('screens.md')],
+    });
+    await run.work({
+      id: 'design.system', role: 'staff-designer', title: 'Specify changes using the existing design system',
+      task: `Review the UX delta and the affected product screens. Reuse actual components and tokens; document their file paths in ${D('design-system.md')}. If it exists, update only affected sections. Specify only missing visual details needed to implement this request. Use a small prototype only for a genuinely new interaction; do not recreate the app, generate alternate directions, or duplicate its tokens. Check the affected screen at desktop and mobile widths if it can be run locally.`,
+      readFirst: [D('ux.md'), D('screens.md'), ...knowledge], deliver: [D('design-system.md')],
+    });
+    await run.commit('design changes within the existing product');
+    await run.reviewLoop('design', {
+      title: 'Design changes', artifacts: [D('ux.md'), D('screens.md'), D('design-system.md')],
+      guidance: 'Check only the requested changes and their usability, accessibility, and consistency with the existing product. Do not demand a new visual direction.',
+    });
+    await run.gate('design', { phase: 'design', title: 'Design changes', artifacts: [D('screens.md'), D('design-system.md')] });
+    return;
+  }
+
   await run.work({
     id: 'design.research',
     role: 'ux-designer',
     title: 'Study real products and sites in this industry',
-    timeoutMin: 180,
-    task: `Before anyone draws anything, study how real products in this space actually look and work. Study at least 12 and preferably 20 live sites or products that real customers use: the leaders in this industry, the strongest direct competitors, and three or four products from other industries that solve a similar interaction problem unusually well. The market research lists candidates; add your own. Choose sites with real users and real revenue, not templates, concept shots or award-bait.
+    task: `Before anyone draws anything, study how real products in this space actually look and work. Reuse the existing reference library first. Study at most 3 relevant sites to resolve concrete design questions, stopping sooner if the questions are answered. Choose sites with real users and real revenue, not templates, concept shots or award-bait.
 
 For every site, capture it with the study tool, which saves full-page desktop and mobile screenshots and extracts the fonts, colours, type sizes, spacing and layout the site really uses, and adds the site to the team's reference library:
 

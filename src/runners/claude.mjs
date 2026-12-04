@@ -55,6 +55,12 @@ export async function runClaude({
   logFile,
   onActivity,
   timeoutMs,
+  signal,
+  onProgress,
+  maxTurns = 40,
+  maxContextTokens = 120000,
+  maxOutputTokens = 24000,
+  allowSubagents = false,
   bin = 'claude',
 }) {
   const args = ['-p', '--model', model, '--effort', effort, '--output-format', 'stream-json', '--verbose'];
@@ -68,10 +74,15 @@ export async function runClaude({
   if (resume) args.push('--resume', resume);
   for (const dir of addDirs) args.push('--add-dir', dir);
   if (mcpConfig) args.push('--mcp-config', mcpConfig);
+  if (!allowSubagents) args.push('--disallowedTools', 'Agent', 'Task');
 
   let result = null;
   let sessionId = resume ?? null;
   let lastText = '';
+  let turns = 0;
+  let contextTokens = 0;
+  let outputTokens = 0;
+  const messages = new Map();
 
   const proc = await runJsonLines({
     cmd: bin,
@@ -81,9 +92,25 @@ export async function runClaude({
     stdin: prompt,
     logFile,
     timeoutMs,
+    signal,
+    stopWhen: (event) => {
+      if (event.type === 'result') return null;
+      if (maxContextTokens && contextTokens > maxContextTokens) return `Context budget reached (${contextTokens} tokens)`;
+      if (maxOutputTokens && outputTokens >= maxOutputTokens) return `Output budget reached (${outputTokens} tokens)`;
+      if (maxTurns && turns >= maxTurns) return `Turn budget reached (${turns} turns)`;
+      return null;
+    },
     onEvent: (event) => {
       if (event.session_id) sessionId = event.session_id;
       if (event.type === 'assistant') {
+        const message = event.message ?? {};
+        const usage = message.usage ?? {};
+        const id = message.id ?? `turn-${turns}`;
+        if (!messages.has(id)) turns++;
+        const output = usage.output_tokens ?? 0;
+        outputTokens += Math.max(0, output - (messages.get(id) ?? 0));
+        messages.set(id, Math.max(output, messages.get(id) ?? 0));
+        contextTokens = (usage.input_tokens ?? 0) + (usage.cache_read_input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0);
         for (const block of event.message?.content ?? []) {
           if (block.type === 'tool_use') onActivity?.(describeToolUse(block));
           else if (block.type === 'text' && block.text?.trim()) lastText = block.text;
@@ -91,11 +118,13 @@ export async function runClaude({
       } else if (event.type === 'result') {
         result = event;
       }
+      onProgress?.({ sessionId, contextTokens, outputTokens, turns, lastText: truncate(lastText, 2500),
+        ...(event.type === 'result' ? { costUsd: event.total_cost_usd ?? 0, usage: event.usage } : {}) });
     },
   });
 
-  if (proc.timedOut) {
-    return { ok: false, sessionId, error: `Timed out after ${Math.round(timeoutMs / 60000)} minutes`, text: lastText };
+  if (proc.interrupted || proc.timedOut) {
+    return { ok: false, paused: true, sessionId, contextTokens, outputTokens, turns, error: proc.stopReason ?? 'Time budget reached', text: lastText };
   }
   if (!result) {
     return {
@@ -113,6 +142,8 @@ export async function runClaude({
     sessionId,
     costUsd: result.total_cost_usd ?? 0,
     turns: result.num_turns ?? 0,
+    contextTokens,
+    usage: result.usage,
     denials: (result.permission_denials ?? []).map((d) => `${d.tool_name}: ${truncate(JSON.stringify(d.tool_input), 120)}`),
   };
   if (result.is_error) out.error = truncate(result.result ?? result.subtype ?? 'unknown error', 500);

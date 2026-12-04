@@ -1,4 +1,5 @@
 import path from 'node:path';
+import fs from 'node:fs';
 import { c, HarnessError } from '../util.mjs';
 import { info, warn } from '../ui.mjs';
 import { CODE_REVIEW } from '../schemas.mjs';
@@ -141,7 +142,7 @@ Resolve each conflict so that both the already-merged work and this task's work 
 export async function build(run, tasks) {
   const E = (rel) => run.doc(`engineering/${rel}`);
   const context = [E('implementation-plan.md'), E('architecture.md'), run.doc('product/PRD.md')];
-  if (run.docExists('design/design-system.md')) context.push(run.doc('design/design-system.md'), run.doc('design/screens.md'), run.doc('design/tokens.css'), run.doc('design/prototype/'));
+  if (run.docExists('design/design-system.md')) context.push(...['design/design-system.md', 'design/screens.md', 'design/tokens.css', 'design/prototype/'].map((p) => run.doc(p)).filter((p) => fs.existsSync(run.abs(p))));
 
   info(`Building ${tasks.length} task(s) with up to ${run.modes.engineers} engineer(s) in parallel`);
   await runTasks(run, tasks, { prefix: 'build', context });

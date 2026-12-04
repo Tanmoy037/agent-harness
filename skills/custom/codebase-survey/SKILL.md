@@ -5,7 +5,7 @@ description: Use when mapping an existing codebase into the team's knowledge bas
 
 # Codebase survey
 
-Every later agent on the team starts from the map you write instead of rediscovering the codebase. A confident but wrong sentence in it will be acted on many times, so a wrong map costs more than a slow one. Write less and be right.
+Every later agent on the team starts from the map you write instead of rediscovering the codebase. A confident but wrong sentence in it will be acted on many times. Write less, cite source locations, and mark unknowns. Stay inside the assignment budget.
 
 ## Where the map lives
 
@@ -19,7 +19,7 @@ Everything goes under `knowledge/` in the Team documents folder named in your as
 | `areas/<id>.md` | staff engineers | One document per area |
 | `deployment.md`, `testing.md`, `security-baseline.md` | platform, QA, security | Cross-cutting maps |
 | `CODEBASE.md` | principal engineer | The full system map |
-| `INDEX.md` | principal engineer | The page everyone reads first, under 200 lines |
+| `INDEX.md` | principal engineer | The page everyone reads first, under 100 lines |
 
 During a survey you change no product code. You write only knowledge documents.
 
@@ -30,14 +30,14 @@ No one reads a large repository top to bottom. Work in this order and stop desce
 1. **Start from the census.** `inventory.md` tells you how big each folder is, which languages dominate, and where the build manifests, pipelines and deployment files are. Size and manifests show where the real units are before you open any source.
 2. **Read what the code says about itself, as claims.** READMEs, architecture notes, CODEOWNERS, workspace and solution files, Makefiles. Documentation rots: treat each statement as a hypothesis and confirm the ones you repeat.
 3. **Find the entry points.** Everything else hangs off them. Look for process mains, route and controller registrations, message and queue consumers, scheduled jobs, CLI command tables, public package exports, and for old systems: servlet and filter mappings in `web.xml`, `Global.asax`, page directories, JCL or scheduler definitions, database triggers and stored procedures. A grep for the framework's registration call is usually faster than browsing folders.
-4. **Follow real flows end to end.** Pick one read, one write and one background flow and trace each from entry point to storage and back, opening every file on the path. Three traced flows teach the layering, the error handling and the data access pattern better than skimming three hundred files.
+4. **Follow real flows end to end.** Trace one representative flow related to the request. Open only relevant symbols and ranges. Trace another flow only if the first leaves a specific correctness question unanswered.
 5. **Sample, state the pattern, then test the pattern.** In a folder of hundreds of similar files, read three (one old, one recent, one unusually large), write down the pattern, then check it mechanically: count files that match with a grep and open the ones that do not. Exceptions are where bugs and special cases live, so list them.
 6. **Use history as a signal.** `git log --since="1 year ago" --format= --name-only -- <path> | sort | uniq -c | sort -rn | head -30` shows where change concentrates. A folder with no commits for years is either stable infrastructure or dead: say which, with the evidence (is it still imported, built, deployed?).
 7. **Go deep where the owner's request lands, honest overview elsewhere.** An overview still names the boundary, the interfaces and the build and test commands.
 
 ### Subagents on large subtrees
 
-Use subagents to read subtrees in parallel when an area is too large to read yourself. Give each a narrow question, the exact paths, and a required answer format that includes a file and symbol reference for every claim. Then verify: open a sample of the cited references yourself, and open all of them for anything the request depends on. A subagent's summary is a lead, not a finding. Never paste one into the knowledge base unchecked, because you are the one accountable for the document.
+Nested agents are disabled by default; ask the harness to assign a narrower follow-up if needed. Only if the assignment explicitly enables subagents, use one for a narrow independent question. Give each a narrow question, the exact paths, and a required answer format that includes a file and symbol reference for every claim. Then verify: open a sample of the cited references yourself, and open all of them for anything the request depends on. A subagent's summary is a lead, not a finding. Never paste one into the knowledge base unchecked, because you are the one accountable for the document.
 
 ## Recognising real boundaries
 
@@ -89,7 +89,7 @@ Section 11 is not an admission of failure. It is what lets the principal enginee
 
 ## INDEX.md and CODEBASE.md
 
-**INDEX.md** is read by every agent before every task, so it must stay short (under 200 lines) and route rather than explain:
+**INDEX.md** is read by every agent before every task, so it must stay short (under 100 lines) and route rather than explain:
 
 - five lines on what the product is;
 - a table "if you need to change X, read Y" pointing at area documents;

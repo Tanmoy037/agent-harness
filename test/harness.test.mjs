@@ -276,6 +276,9 @@ test('full pipeline on a new product with stand-in agents', () => {
   assert.equal(git(dir, 'branch', '--list', 'harness/*'), '', 'merged task branches are deleted');
   assert.ok(memory.list('role', { role: 'senior-engineer' }).some((l) => /empty state/.test(l.lesson)), 'the retrospective stored a lesson');
   assert.ok(memory.readMetrics().some((m) => m.status === 'done' && m.verifyRounds === 2));
+  const repeated = harness(['run', 'Build a tiny invoicing app', '--project', dir, '--defaults', '--no-interactive', '--quiet']);
+  assert.match(repeated.stdout, /already complete/);
+  assert.equal(fs.readdirSync(path.join(dir, '.harness', 'runs')).length, 1);
 });
 
 test('existing codebase: surveyed on its own branch, pauses at the design approval, resumes', () => {
@@ -292,7 +295,8 @@ test('existing codebase: surveyed on its own branch, pauses at the design approv
   const r = harness(['run', 'Add CSV export', '--project', dir, '--defaults', '--no-interactive', '--quiet']);
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.match(r.stdout, /Surveying the codebase: 12 source files/);
-  assert.match(r.stdout, /Paused\. Waiting for you to choose a design direction/);
+  assert.match(r.stdout, /Paused\. Waiting for your approval: Design changes/);
+  assert.doesNotMatch(r.stdout, /Propose three distinct design directions/);
   assert.ok(fs.existsSync(path.join(dir, 'docs', 'team', 'knowledge', 'INDEX.md')), 'knowledge base written beside the existing docs');
   assert.ok(fs.existsSync(path.join(dir, 'docs', 'team', 'knowledge', 'areas', 'core.md')));
   assert.match(git(dir, 'rev-parse', '--abbrev-ref', 'HEAD'), /^harness\//);
@@ -303,15 +307,281 @@ test('existing codebase: surveyed on its own branch, pauses at the design approv
 
   // Resuming repeats no finished step and stops at the same approval point.
   const again = harness(['resume', '--project', dir, '--no-interactive', '--quiet']);
-  assert.match(again.stdout, /Paused\. Waiting for you to choose a design direction/);
+  assert.match(again.stdout, /Paused\. Waiting for your approval: Design changes/);
   assert.doesNotMatch(again.stdout, /Survey area/);
 
   // The map is current, so a new run does not survey again.
-  const second = harness(['run', 'Another change', '--project', dir, '--defaults', '--approvals', 'autonomous', '--no-interactive', '--quiet', '--until', 'survey']);
+  const second = harness(['run', 'Another change', '--new-run', '--project', dir, '--defaults', '--approvals', 'autonomous', '--no-interactive', '--quiet', '--until', 'survey']);
   assert.match(second.stdout, /codebase map is current/);
 });
 
 test('the harness refuses to run on itself and reports unknown modes', () => {
   assert.match(harness(['run', 'x', '--project', ROOT, '--defaults', '--no-interactive']).stdout, /harness itself/);
   assert.match(harness(['run', 'x', '--project', tmp('bad'), '--defaults', '--no-interactive', '--access', 'yolo']).stdout, /Unknown access mode/);
+});
+
+const { RunState } = await import('../src/state.mjs');
+const { Run, PauseRun } = await import('../src/run.mjs');
+const { runClaude } = await import('../src/runners/claude.mjs');
+const { sendControl, pendingControl, applyControl, acquireRunLock } = await import('../src/control.mjs');
+const { spawn } = await import('node:child_process');
+
+function testRun(name) {
+  const dir = tmp(name);
+  const state = RunState.create(dir, { request: 'Fix the requested behavior', modes: DEFAULT_MODES, docsDir: 'docs' });
+  return new Run({ projectDir: dir, state, team: loadTeam(), modes: DEFAULT_MODES, ui: { interactive: false }, options: { quiet: true, staggerMs: 0 } });
+}
+const reportDone = { status: 'done', summary: 'Finished', outputs: [], questions: [], findings: [], handoff: '' };
+
+test('resumed cumulative costs are counted once and recovered reports avoid another agent call', async () => {
+  const run = testRun('recovery');
+  run.state.setStep('survey.plan', { status: 'done', sessionId: 'same-session', costUsd: 2 });
+  run.state.setStep('survey.synthesis.r1', { status: 'running', sessionId: 'same-session', costUsd: 5 });
+  fs.mkdirSync(path.join(run.state.dir, 'logs'));
+  fs.writeFileSync(run.state.logFile('survey.plan'), JSON.stringify({ type: 'result', session_id: 'same-session', total_cost_usd: 2, structured_output: reportDone }) + '\n');
+  fs.writeFileSync(run.state.logFile('survey.synthesis.r1'), JSON.stringify({ type: 'result', session_id: 'same-session', total_cost_usd: 5, structured_output: reportDone }) + '\n');
+  const recovered = RunState.load(run.projectDir, run.state.id);
+  assert.equal(recovered.totals().costUsd, 5);
+  assert.equal(recovered.step('survey.synthesis.r1').status, 'done');
+  recovered.recordSession('same-session', { costUsd: 4 });
+  assert.equal(recovered.totals().costUsd, 5, 'out-of-order totals cannot reduce known usage');
+  run.state = recovered;
+  run.invoke = () => assert.fail('finished work must not launch an agent');
+  await run.work({ id: 'survey.synthesis.r1', role: 'principal-engineer', title: 'Synthesis', task: 'Finish' });
+});
+
+test('a hard-killed transcript recovers its early session ID and context size', () => {
+  const run = testRun('early-session');
+  run.state.setStep('survey.plan', { status: 'running', engine: 'claude' });
+  fs.mkdirSync(path.dirname(run.state.logFile('survey.plan')));
+  fs.writeFileSync(run.state.logFile('survey.plan'), [
+    JSON.stringify({ type: 'system', session_id: 'recover-me' }),
+    JSON.stringify({ type: 'assistant', message: { usage: { input_tokens: 200, cache_read_input_tokens: 100000 } } }),
+    '{partial',
+  ].join('\n'));
+  const state = RunState.load(run.projectDir, run.state.id);
+  assert.equal(state.step('survey.plan').sessionId, 'recover-me');
+  assert.equal(state.step('survey.plan').contextTokens, 100200);
+  assert.equal(state.step('survey.plan').status, 'running');
+});
+
+test('resume retains bounded sessions, rotates oversized context, and uses files for new assignments', async () => {
+  const run = testRun('context');
+  run.state.setStep('old', { status: 'done', sessionId: 'huge', engine: 'claude', contextTokens: 610000, report: { ...reportDone, handoff: 'Use src/widget.js; unit checks already passed.' } });
+  const calls = [];
+  run.invoke = async (spec, role, engine, prompt, opts) => {
+    calls.push({ id: spec.id, prompt, resume: opts.resume });
+    return { ok: true, sessionId: `session-${spec.id}`, structured: reportDone, costUsd: 1 };
+  };
+  await run.work({ id: 'new', role: 'staff-engineer', title: 'Revise', task: 'Fix only the named issue', resumeFrom: 'old' });
+  assert.equal(calls[0].resume, null);
+  assert.match(calls[0].prompt, /src\/widget.js/);
+  for (const [id, size, expected] of [['bounded', 40000, 'keep'], ['oversized', 150000, null]]) {
+    run.state.setStep(id, { status: 'paused', sessionId: 'keep', engine: 'claude', contextTokens: size });
+    await run.work({ id, role: 'staff-engineer', title: id, task: 'Continue' });
+    assert.equal(calls.at(-1).resume, expected);
+  }
+  assert.equal(run.state.totals().costUsd, 3);
+});
+
+test('blocked work and budget stops pause without automatic retry or false completion', async () => {
+  for (const result of [
+    { ok: true, structured: { ...reportDone, status: 'blocked', handoff: 'Missing local fixture' } },
+    { ok: false, paused: true, error: 'Turn budget reached' },
+  ]) {
+    const run = testRun('bounded');
+    let calls = 0;
+    run.invoke = async () => { calls++; return result; };
+    await assert.rejects(run.work({ id: 'test', role: 'staff-engineer', title: 'Task', task: 'Do it' }), PauseRun);
+    assert.equal(calls, 1);
+    assert.equal(run.state.step('test').status, 'paused');
+  }
+});
+
+test('completed artifacts are reused and missing deliverables are repaired with the prior handoff', async () => {
+  const run = testRun('artifacts');
+  run.state.setStep('doc', { status: 'done', report: { ...reportDone, handoff: 'Only the design note is needed.' } });
+  let calls = 0;
+  run.invoke = async (spec, role, engine, prompt) => {
+    calls++;
+    assert.match(prompt, /Only the design note/);
+    fs.mkdirSync(path.join(run.projectDir, 'docs'));
+    fs.writeFileSync(path.join(run.projectDir, 'docs', 'note.md'), 'Done');
+    return { ok: true, structured: reportDone };
+  };
+  const spec = { id: 'doc', role: 'staff-engineer', title: 'Note', task: 'Repair missing note', deliver: ['docs/note.md'] };
+  await run.work(spec);
+  await run.work(spec);
+  assert.equal(calls, 1);
+});
+
+test('control inbox is durable, idempotent, and does not overwrite active state', () => {
+  const run = testRun('control');
+  const before = fs.readFileSync(run.state.file, 'utf8');
+  sendControl(run.state, { message: 'Reuse the existing design' });
+  assert.equal(fs.readFileSync(run.state.file, 'utf8'), before);
+  const commands = pendingControl(run.state);
+  assert.equal(commands.length, 1);
+  applyControl(run.state, commands);
+  applyControl(run.state, commands);
+  assert.equal(run.state.data.instructions.length, 1);
+  assert.equal(pendingControl(run.state).length, 0);
+  const release = acquireRunLock(run.projectDir, run.state.id);
+  assert.throws(() => acquireRunLock(run.projectDir, 'other'), /already active/);
+  release();
+  acquireRunLock(run.projectDir, 'other')();
+});
+
+function mockClaude(dir, body) {
+  const bin = path.join(dir, 'mock-claude');
+  fs.writeFileSync(bin, '#!/usr/bin/env node\n' + body);
+  fs.chmodSync(bin, 0o755);
+  return bin;
+}
+
+test('runner stops at its turn budget and persists session progress before the final result', async () => {
+  const dir = tmp('runner-budget');
+  const bin = mockClaude(dir, `
+    console.log(JSON.stringify({ type: 'system', session_id: 'early' }));
+    console.log(JSON.stringify({ type: 'assistant', session_id: 'early', message: { id: 'm1', usage: { input_tokens: 100, output_tokens: 20 }, content: [] } }));
+    setInterval(() => {}, 1000);
+  `);
+  const progress = [];
+  const res = await runClaude({ bin, cwd: dir, prompt: 'test', logFile: path.join(dir, 'log.jsonl'), maxTurns: 1, timeoutMs: 5000, onProgress: (p) => progress.push(p) });
+  assert.equal(progress[0].sessionId, 'early');
+  assert.equal(res.paused, true);
+  assert.match(res.error, /Turn budget/);
+  assert.equal(res.turns, 1);
+});
+
+test('runner aborts a live child promptly and refuses a pre-aborted launch', async () => {
+  const dir = tmp('abort');
+  const controller = new AbortController();
+  const started = Date.now();
+  const res = await runJsonLines({ cmd: process.execPath, args: ['-e', 'console.log(JSON.stringify({ready:true}));setInterval(()=>{},1000)'], cwd: dir, env: process.env, logFile: path.join(dir, 'log'), signal: controller.signal, onEvent: () => controller.abort('Owner steering') });
+  assert.equal(res.interrupted, true);
+  assert.equal(res.stopReason, 'Owner steering');
+  assert.ok(Date.now() - started < 4000);
+  const skipped = await runJsonLines({ cmd: 'must-not-exist', signal: controller.signal });
+  assert.equal(skipped.interrupted, true);
+});
+
+test('same failed request resumes automatically; a different request requires explicit --new-run', () => {
+  const dir = tmp('reuse-failed');
+  const first = harness(['run', 'Add export', '--project', dir, '--defaults', '--no-interactive', '--quiet', '--until', 'intake']);
+  assert.equal(first.status, 0, first.stdout + first.stderr);
+  const runs = path.join(dir, '.harness', 'runs');
+  const id = fs.readdirSync(runs)[0];
+  const file = path.join(runs, id, 'state.json');
+  const state = JSON.parse(fs.readFileSync(file));
+  state.status = 'failed';
+  fs.writeFileSync(file, JSON.stringify(state));
+  const repeated = harness(['run', 'Add export', '--project', dir, '--defaults', '--no-interactive', '--quiet', '--until', 'intake']);
+  assert.equal(repeated.status, 0, repeated.stdout + repeated.stderr);
+  assert.match(repeated.stdout, /Continuing/);
+  assert.equal(fs.readdirSync(runs).length, 1);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file)).steps, state.steps, 'completed assignments were not repeated');
+  const other = harness(['run', 'Another request', '--project', dir, '--defaults', '--no-interactive']);
+  assert.equal(other.status, 1);
+  assert.match(other.stdout, /Unfinished work exists/);
+});
+
+test('live steering interrupts an assignment, retains completed work, and continues automatically', { timeout: 20000 }, async () => {
+  const dir = tmp('live-steer');
+  const child = spawn(process.execPath, [BIN, 'run', 'Fix one behavior', '--project', dir, '--defaults', '--no-interactive', '--quiet', '--until', 'discovery'], {
+    env: { ...process.env, HARNESS_FAKE_AGENTS: '1', HARNESS_FAKE_DELAY_MS: '600', HARNESS_MEMORY_DIR: MEM, NO_COLOR: '1' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let output = '';
+  child.stdout.on('data', (s) => { output += s; });
+  child.stderr.on('data', (s) => { output += s; });
+  const exit = new Promise((resolve) => child.on('close', resolve));
+  let file;
+  let before;
+  try {
+    for (let i = 0; i < 200; i++) {
+      const runs = path.join(dir, '.harness', 'runs');
+      if (fs.existsSync(runs)) {
+        file = path.join(runs, fs.readdirSync(runs)[0], 'state.json');
+        if (fs.existsSync(file)) {
+          const state = JSON.parse(fs.readFileSync(file));
+          if (state.steps['discovery.market-research']?.status === 'running') { before = state; break; }
+        }
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.ok(before, output);
+    const competing = harness(['run', 'Different task', '--new-run', '--project', dir, '--defaults', '--no-interactive', '--quiet']);
+    assert.equal(competing.status, 1);
+    assert.match(competing.stdout, /already active/);
+    assert.equal(fs.readdirSync(path.join(dir, '.harness', 'runs')).length, 1);
+    const sent = harness(['steer', 'Reuse existing work; focus only on export behavior', '--project', dir]);
+    assert.equal(sent.status, 0, sent.stdout + sent.stderr);
+    assert.equal(await exit, 0, output);
+    const after = JSON.parse(fs.readFileSync(file));
+    assert.equal(after.instructions[0].message, 'Reuse existing work; focus only on export behavior');
+    assert.deepEqual(after.steps['intake.brief'], before.steps['intake.brief']);
+    assert.equal(after.steps['discovery.market-research'].invocations, 2);
+    assert.match(output, /Continuing from saved work/);
+  } finally { if (child.exitCode === null) child.kill('SIGKILL'); }
+});
+
+test('an older successful transcript does not complete an interrupted later attempt', () => {
+  const run = testRun('attempt-recovery');
+  const prior = JSON.stringify({ type: 'result', session_id: 'previous', total_cost_usd: 2, structured_output: reportDone }) + '\n';
+  const current = JSON.stringify({ type: 'system', session_id: 'current' }) + '\n';
+  const log = run.state.logFile('work');
+  fs.mkdirSync(path.dirname(log));
+  fs.writeFileSync(log, prior + current);
+  run.state.setStep('work', { status: 'running', activeLog: 'work.jsonl', activeLogOffset: Buffer.byteLength(prior) });
+  const restored = RunState.load(run.projectDir, run.state.id);
+  assert.equal(restored.step('work').status, 'running');
+  assert.equal(restored.step('work').sessionId, 'current');
+  assert.equal(restored.totals().costUsd, 2);
+});
+
+test('a result emitted during steering is not incorrectly recovered as completed', () => {
+  const run = testRun('steer-recovery');
+  const log = run.state.logFile('work');
+  fs.mkdirSync(path.dirname(log));
+  fs.writeFileSync(log, JSON.stringify({ type: 'result', session_id: 's', total_cost_usd: 2, structured_output: reportDone }) + '\n');
+  run.state.setStep('work', { status: 'paused', steeringPending: true });
+  const restored = RunState.load(run.projectDir, run.state.id);
+  assert.equal(restored.step('work').status, 'paused');
+  assert.equal(restored.totals().costUsd, 2);
+});
+
+test('context and output budgets stop the runner independently of the turn budget', async () => {
+  for (const [limit, usage, expected] of [
+    [{ maxContextTokens: 100 }, { input_tokens: 10, cache_read_input_tokens: 101, output_tokens: 1 }, /Context budget/],
+    [{ maxOutputTokens: 10 }, { input_tokens: 1, output_tokens: 11 }, /Output budget/],
+  ]) {
+    const dir = tmp('token-guard');
+    const event = { type: 'assistant', session_id: 'guard', message: { id: 'msg', usage, content: [] } };
+    const bin = mockClaude(dir, `console.log(${JSON.stringify(JSON.stringify(event))});setInterval(()=>{},1000);`);
+    const res = await runClaude({ bin, cwd: dir, prompt: 'test', logFile: path.join(dir, 'log'), timeoutMs: 5000, ...limit });
+    assert.equal(res.paused, true);
+    assert.match(res.error, expected);
+  }
+});
+
+test('single-role tasks obey queued steering and resume the original run', () => {
+  const dir = tmp('ask-resume');
+  const state = RunState.create(dir, { request: 'Describe the export flow', modes: DEFAULT_MODES, docsDir: 'docs' });
+  state.setStatus('paused', { only: ['ask'], phase: 'ask', askRole: 'staff-engineer' });
+  sendControl(state, { message: 'Only inspect the CSV export entry point' });
+  const res = harness(['resume', state.id, '--project', dir, '--no-interactive', '--quiet']);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  const after = RunState.load(dir, state.id);
+  assert.equal(after.data.status, 'done');
+  assert.equal(after.data.instructions[0].message, 'Only inspect the CSV export entry point');
+  assert.equal(fs.readdirSync(path.join(dir, '.harness', 'runs')).length, 1);
+});
+
+test('run IDs do not collide when the same request is created in the same second', () => {
+  const dir = tmp('ids');
+  const input = { request: 'Same task', modes: DEFAULT_MODES, docsDir: 'docs' };
+  const a = RunState.create(dir, input);
+  const b = RunState.create(dir, input);
+  assert.notEqual(a.id, b.id);
 });

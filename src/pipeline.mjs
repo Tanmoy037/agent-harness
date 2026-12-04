@@ -18,6 +18,7 @@ import { build } from './phases/build.mjs';
 import { verify } from './phases/verify.mjs';
 import { launch, release } from './phases/release.mjs';
 import { retrospective, runMetrics } from './phases/retro.mjs';
+import { acquireRunLock, pendingControl, applyControl } from './control.mjs';
 
 export const PHASES = [
   { id: 'survey', title: 'Understand the existing product', run: survey },
@@ -138,7 +139,14 @@ export async function createRun(projectDir, { request, modes }) {
 }
 
 /** Execute (or continue) a run. Returns the final status. */
-export async function executeRun(projectDir, state, { ui, options = {}, from, until, only } = {}) {
+export async function executeRun(projectDir, state, { ui, options = {}, from, until, only, lockHeld = false } = {}) {
+  const unlock = lockHeld ? () => {} : acquireRunLock(projectDir, state.id);
+  try {
+    return await executeLocked(projectDir, state, { ui, options, from, until, only });
+  } finally { unlock(); }
+}
+
+async function executeLocked(projectDir, state, { ui, options = {}, from, until, only } = {}) {
   const built = buildTeam();
   for (const p of built.problems) warn(p);
   const team = loadTeam();
@@ -150,6 +158,7 @@ export async function executeRun(projectDir, state, { ui, options = {}, from, un
   const onSignal = () => {
     if (interrupted) process.exit(130);
     interrupted = true;
+    run.controller.abort('Interrupted by the owner');
     console.log(c.yellow('\nStopping the agents… (press Ctrl-C again to force quit)'));
     killAll();
   };
@@ -157,24 +166,46 @@ export async function executeRun(projectDir, state, { ui, options = {}, from, un
   process.on('SIGTERM', onSignal);
 
   const started = Date.now();
+  const watcher = setInterval(() => {
+    try { run.checkControl(); } catch (err) { if (!(err instanceof PauseRun)) run.controller.abort(err.message); }
+  }, 300);
   try {
+    const waiting = pendingControl(state);
+    applyControl(state, waiting);
+    if (waiting.at(-1)?.kind === 'pause') throw new PauseRun('Paused by the owner.');
     await prepareRepository(projectDir, state, ui);
     banner(`Run ${state.id}`);
     console.log(describeModes(modes));
     console.log(`Product folder: ${projectDir}\nTeam documents: ${path.join(projectDir, state.data.docsDir)}\n`);
+    info('Redirect the active team from another terminal: harness steer "your instruction" --project ' + projectDir);
     state.setStatus('running', { error: undefined, pausedReason: undefined });
 
-    for (const phase of phases) {
+    for (let index = 0; index < phases.length; index++) {
+      const phase = phases[index];
       if (phase.when && !phase.when(run)) continue;
       if (state.data.phasesDone?.includes(phase.id) && phase.id !== 'retro') continue;
       banner(phase.title);
       state.setStatus('running', { phase: phase.id });
-      await phase.run(run);
+      try {
+        await phase.run(run);
+        run.checkControl();
+      } catch (err) {
+        const commands = pendingControl(state);
+        if (err instanceof PauseRun && commands.length && !interrupted) {
+          applyControl(state, commands);
+          if (commands.at(-1).kind === 'pause') throw new PauseRun('Paused by the owner.');
+          run.controller = new AbortController();
+          info('Owner instructions received. Continuing from saved work with the updated direction.');
+          index--;
+          continue;
+        }
+        throw err;
+      }
       state.setStatus('running', { phasesDone: [...new Set([...(state.data.phasesDone ?? []), phase.id])] });
       if (interrupted) throw new PauseRun('Interrupted.');
     }
 
-    const complete = phases.at(-1).id === PHASE_IDS.at(-1);
+    const complete = only?.length ? phases.every((p) => state.data.phasesDone?.includes(p.id) || (p.when && !p.when(run))) : phases.at(-1).id === PHASE_IDS.at(-1);
     state.setStatus(complete ? 'done' : 'paused', complete ? {} : { pausedReason: `Stopped after phase "${phases.at(-1).id}" as requested.` });
     printSummary(run, Date.now() - started);
     return state.data.status;
@@ -191,6 +222,7 @@ export async function executeRun(projectDir, state, { ui, options = {}, from, un
     console.log(c.dim('Finished steps are saved. After fixing the cause, continue with: harness resume'));
     return 'failed';
   } finally {
+    clearInterval(watcher);
     process.off('SIGINT', onSignal);
     process.off('SIGTERM', onSignal);
   }

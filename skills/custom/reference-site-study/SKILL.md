@@ -1,6 +1,6 @@
 ---
 name: reference-site-study
-description: Use when starting any design work, before proposing a direction, layout or style - to study 12 to 20 real, live products that real customers use, capture and measure them, tear each one down, and synthesise what the category expects, what it has worn out, and where this product can be distinct.
+description: Use when an assigned design question requires external reference research. Reuse existing evidence, then study at most three relevant live products and return actionable findings. Skip for existing-product changes whose own design system answers the question.
 ---
 
 # Reference site study
@@ -9,17 +9,17 @@ Design that starts from a blank page comes out as the average of everything the 
 
 The study is of **live products with real customers**, opened and measured, not of galleries, concept shots or memory. Galleries only supply names.
 
-## 1. Build the reference set (12 to 20)
+## 1. Choose up to three references for the unanswered question
 
-Fill this grid. Record for each entry why it was chosen; "it is popular" is not a reason.
+Choose from these categories; do not fill every row. Record the exact question each reference will answer. Stop when it is answered. "It is popular" is not a reason.
 
 | Slot | How many | What belongs here |
 |---|---|---|
-| Category leaders | 3 to 5 | The products most customers in this industry already use. They define what users expect. |
-| Direct competitors | 3 to 5 | Whoever the customer would choose instead of us, including the ones the owner named. |
-| Challengers | 2 to 3 | Newer products winning on experience. They show where the category is moving. |
-| Adjacent | 2 to 3 | Products in a neighbouring category solving the same interaction problem (scheduling, comparison, onboarding, dense data). |
-| Out of category | 3 or more | Chosen for one specific quality we want: a typographic voice, a way of showing proof, a calm dense table, a memorable first screen. These keep the direction from being the category average. |
+| Category leaders | 0 to 1 | The products most customers in this industry already use. They define what users expect. |
+| Direct competitors | 0 to 1 | Whoever the customer would choose instead of us, including the ones the owner named. |
+| Challengers | 0 to 1 | Newer products winning on experience. They show where the category is moving. |
+| Adjacent | 0 to 1 | Products in a neighbouring category solving the same interaction problem (scheduling, comparison, onboarding, dense data). |
+| Out of category | 0 to 1 | Chosen for one specific quality we want: a typographic voice, a way of showing proof, a calm dense table, a memorable first screen. These keep the direction from being the category average. |
 
 Sources for names: the market research document, the owner's interview answers (their admired and disliked products are mandatory entries), web search for the category's leaders, software review sites' category pages, and one or two gallery category pages (see `design-reference-sources`). Check the team's reference library in the assignment and reuse relevant earlier captures instead of redoing them.
 
@@ -71,7 +71,7 @@ The sheets are evidence; the synthesis is the product of the study. End the docu
 
 ## Quality check before you finish
 
-- At least 12 references captured and torn down, at least three from outside the category, every one a live product.
+- The assigned questions are answered with evidence from at most three live products or reused captures; no quota of references is required.
 - Every sheet contains named typefaces and measured values, not impressions.
 - You looked at the phone captures, not only desktop.
 - The clichés list would let a reviewer reject a generic design by pointing at it.

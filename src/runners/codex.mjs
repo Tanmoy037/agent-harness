@@ -51,6 +51,8 @@ export async function runCodex({
   logFile,
   onActivity,
   timeoutMs,
+  signal,
+  onProgress,
   bin = 'codex',
 }) {
   const args = ['exec', '--skip-git-repo-check', '-C', roleDir, '-s', sandbox];
@@ -81,6 +83,7 @@ export async function runCodex({
     stdin: prompt,
     logFile,
     timeoutMs,
+    signal,
     onEvent: (event) => {
       if (event.type === 'thread.started') sessionId = event.thread_id;
       else if (event.type === 'turn.completed') usage = event.usage ?? null;
@@ -93,11 +96,12 @@ export async function runCodex({
         const line = describeItem(event.item);
         if (line) onActivity?.(line);
       }
+      onProgress?.({ sessionId, usage });
     },
   });
 
-  if (proc.timedOut) {
-    return { ok: false, sessionId, text: lastMessage, error: `Timed out after ${Math.round(timeoutMs / 60000)} minutes` };
+  if (proc.timedOut || proc.interrupted) {
+    return { ok: false, paused: true, sessionId, text: lastMessage, error: proc.stopReason ?? 'Time budget reached' };
   }
   if (proc.code !== 0 || (failure && !lastMessage)) {
     return {

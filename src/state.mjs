@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { readJson, writeJson, timestampId, slug, HarnessError } from './util.mjs';
 
 /**
@@ -44,7 +45,7 @@ export class RunState {
   }
 
   static create(projectDir, { request, modes, docsDir }) {
-    const id = `${timestampId()}-${slug(request, 28)}`;
+    const id = `${timestampId()}-${slug(request, 28)}-${randomUUID().slice(0, 6)}`;
     const state = new RunState(projectDir, {
       id,
       request,
@@ -68,7 +69,56 @@ export class RunState {
   static load(projectDir, id) {
     const file = path.join(runsDir(projectDir), id, 'state.json');
     if (!fs.existsSync(file)) throw new HarnessError(`No run "${id}" in ${projectDir}`);
-    return new RunState(projectDir, readJson(file));
+    const state = new RunState(projectDir, readJson(file));
+    state.recoverLogs();
+    return state;
+  }
+
+  /** Recover early session IDs and completed reports even after a hard kill. Also
+   * migrate old cumulative-cost accounting without making another model call. */
+  recoverLogs() {
+    const dir = path.join(this.dir, 'logs');
+    if (!fs.existsSync(dir)) return;
+    this.data.sessions ??= {};
+    for (const name of fs.readdirSync(dir).filter((f) => f.endsWith('.jsonl')).sort()) {
+      const stepId = name.replace(/(?:\.retry\d+)?\.jsonl$/, '');
+      const step = this.data.steps[stepId];
+      if (!step) continue;
+      const stat = fs.statSync(path.join(dir, name));
+      this.data.logOffsets ??= {};
+      if (this.data.logOffsets[name] === stat.size) continue;
+      let offset = 0;
+      for (const line of fs.readFileSync(path.join(dir, name), 'utf8').split('\n')) {
+        const current = !step.activeLog || (step.activeLog === name && offset >= (step.activeLogOffset ?? 0));
+        offset += Buffer.byteLength(line) + 1;
+        let event;
+        try { event = JSON.parse(line); } catch { continue; }
+        const sessionId = event.session_id ?? (event.type === 'thread.started' ? event.thread_id : null);
+        if (sessionId && current) step.sessionId = sessionId;
+        if (current && event.type === 'assistant' && event.message?.usage) {
+          const u = event.message.usage;
+          step.contextTokens = (u.input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0);
+        }
+        if (event.type === 'result' && sessionId && Number.isFinite(event.total_cost_usd)) {
+          this.recordSession(sessionId, { costUsd: event.total_cost_usd, contextTokens: step.contextTokens }, false);
+          const report = event.structured_output;
+          if (current && !step.steeringPending && !event.is_error && report && (!report.status || report.status === 'done') && step.status !== 'done') {
+            Object.assign(step, { status: 'done', report, recovered: true });
+          }
+        }
+      }
+      this.data.logOffsets[name] = stat.size;
+    }
+  }
+
+  recordSession(id, update, save = true) {
+    this.data.sessions ??= {};
+    const old = this.data.sessions[id] ?? {};
+    this.data.sessions[id] = {
+      ...old, ...update,
+      costUsd: Math.max(old.costUsd ?? 0, update.costUsd ?? 0),
+    };
+    if (save) this.save();
   }
 
   save() {
@@ -120,7 +170,8 @@ export class RunState {
       steps: steps.length,
       done: steps.filter((s) => s.status === 'done').length,
       failed: steps.filter((s) => s.status === 'failed').length,
-      costUsd: steps.reduce((sum, s) => sum + (s.costUsd ?? 0), 0),
+      costUsd: Object.values(this.data.sessions ?? {}).reduce((sum, s) => sum + (s.costUsd ?? 0), 0)
+        + steps.filter((s) => !this.data.sessions?.[s.sessionId]).reduce((sum, s) => sum + (s.costUsd ?? 0), 0),
       durationMs: steps.reduce((sum, s) => sum + (s.durationMs ?? 0), 0),
     };
   }

@@ -6,11 +6,12 @@ import { UI, banner, info, ok, warn, fail } from './ui.mjs';
 import { chooseModes, modesFromFlags, validateModes, normalizeModes, describeModes, DEFAULT_MODES, APPROVALS, ACCESS, PRODUCT_TYPES, DIRECTOR_ENGINES, SURVEY } from './modes.mjs';
 import { RunState, latestRun, listRuns, loadProjectConfig } from './state.mjs';
 import { createRun, executeRun, detectExisting, PHASES, PHASE_IDS } from './pipeline.mjs';
-import { Run } from './run.mjs';
+import { Run, PauseRun } from './run.mjs';
 import { buildTeam, loadTeam, allSkills, skillDescription, BUILD_DIR } from './team.mjs';
 import { installSkills, auditSkills, loadSources } from './skills.mjs';
 import { retrospective } from './phases/retro.mjs';
 import * as memory from './memory.mjs';
+import { sendControl, acquireRunLock, pendingControl, applyControl } from './control.mjs';
 
 const HELP = `${c.bold('harness')} — a software company of AI agents
 
@@ -18,6 +19,8 @@ ${c.bold('Build something')}
   harness run "<what you want built>"     Start a run in the current folder (new or existing product)
   harness resume [run-id]                 Continue a paused, interrupted or failed run
   harness status                          Show the latest run: phase, steps, time, cost
+  harness steer "<instruction>"           Interrupt active work and continue with new direction
+  harness pause                           Stop active work; retain sessions and checkpoints
   harness survey                          Only map an existing codebase into the team's knowledge base
   harness ask <role> "<task>"             Give one task to one team member
 
@@ -48,9 +51,39 @@ ${c.bold('Run control')}
   --from <phase> --until <phase>          Run part of the pipeline: ${PHASE_IDS.join(', ')}
   --quiet                                 Hide the live activity lines
   --no-interactive                        Never prompt; pause at approval points instead
+  --new-run                               Explicitly start over instead of continuing unfinished work
+  --max-cost <USD>                        API-equivalent budget per execution (default: 30; 0 disables)
+  --max-minutes <minutes>                Wall-time budget per execution (default: 90; 0 disables)
+  --step-minutes <minutes>               Maximum time per assignment (default: 20)
+  --max-turns <turns>                    Maximum Claude turns per work assignment (default: 40)
+  --redesign                              Explore a new visual direction for an existing product
 `;
 
 const options = () => readJson(path.join(HARNESS_HOME, 'harness.config.json'), {}).options ?? {};
+
+function runOptions(flags, saved = {}) {
+  const out = { ...options(), ...saved, quiet: Boolean(flags.quiet) };
+  for (const [flag, key] of Object.entries({ maxCost: 'maxRunCostUsd', maxMinutes: 'maxRunMinutes', stepMinutes: 'stepTimeoutMin', maxTurns: 'maxTurns' })) {
+    if (flags[flag] === undefined) continue;
+    const value = Number(flags[flag]);
+    if (!Number.isFinite(value) || value < 0 || (['stepMinutes', 'maxTurns'].includes(flag) && value === 0)) throw new HarnessError(`Invalid --${flag}: use a positive number (budgets also accept 0).`);
+    out[key] = value;
+  }
+  if (flags.redesign !== undefined) out.redesign = Boolean(flags.redesign);
+  return out;
+}
+
+function resumableRun(projectDir, request, flags, only) {
+  if (flags.newRun) return null;
+  const runs = listRuns(projectDir);
+  const latest = runs.at(-1);
+  if (!only?.includes('survey') && latest?.status === 'done' && latest.request.trim() === request.trim()
+      && JSON.stringify(latest.only ?? null) === JSON.stringify(only ?? null)) return latest;
+  const last = runs.filter((r) => ['paused', 'running', 'failed'].includes(r.status)).at(-1);
+  if (!last) return null;
+  if (last.request.trim() === request.trim() && JSON.stringify(last.only ?? null) === JSON.stringify(only ?? null)) return last;
+  throw new HarnessError(`Unfinished work exists: ${last.id} (${last.status}, ${last.phase}). Use "harness resume" to continue, "harness steer" to change its instructions, or --new-run to deliberately start a separate request.`);
+}
 
 function projectDirOf(flags) {
   return path.resolve(flags.project ? String(flags.project) : process.cwd());
@@ -105,17 +138,21 @@ async function cmdRun(flags) {
   if (!request && ui.interactive) request = await ui.text('What should the team build?', { hint: 'Describe it in your own words. The director will ask follow-up questions.' });
   if (!request) throw new HarnessError('Say what to build: harness run "<what you want built>"');
 
-  const unfinished = listRuns(projectDir).filter((r) => r.status === 'paused' || r.status === 'running');
-  if (unfinished.length && ui.interactive) {
-    const last = unfinished.at(-1);
-    warn(`This product has an unfinished run (${last.id}, ${last.status} in phase "${last.phase}").`);
-    if (!(await ui.confirm('Start a new run anyway? (No = stop here; use "harness resume" to continue the old one)', { fallback: false }))) return 0;
+  const unfinished = resumableRun(projectDir, request, flags);
+  if (unfinished) {
+    info(`Continuing ${unfinished.id}; completed work will be reused.`);
+    return cmdResume({ ...flags, _: [unfinished.id] });
   }
 
   const modes = await resolveModes(ui, projectDir, flags);
-  const state = await createRun(projectDir, { request, modes });
-  const status = await executeRun(projectDir, state, { ui, options: { ...options(), quiet: Boolean(flags.quiet) }, from: flags.from, until: flags.until });
-  return status === 'failed' ? 1 : 0;
+  const unlock = acquireRunLock(projectDir, 'starting');
+  try {
+    const state = await createRun(projectDir, { request, modes });
+    state.data.options = runOptions(flags);
+    state.save();
+    const status = await executeRun(projectDir, state, { ui, options: state.data.options, from: flags.from, until: flags.until, lockHeld: true });
+    return status === 'failed' ? 1 : 0;
+  } finally { unlock(); }
 }
 
 async function cmdResume(flags) {
@@ -127,15 +164,16 @@ async function cmdResume(flags) {
     return 0;
   }
   const state = RunState.load(projectDir, data.id);
+  if (state.data.only?.includes('ask')) return cmdAsk({ ...flags, _: [state.data.askRole ?? state.step('ask.task')?.role, state.data.request], resumeId: state.id });
   const fromFlags = modesFromFlags(flags);
   if (Object.keys(fromFlags).length) {
     state.data.modes = validateModes({ ...state.data.modes, ...fromFlags });
-    state.save();
     info(`Modes changed for this run:\n${describeModes(state.data.modes)}`);
   }
+  state.data.options = runOptions(flags, state.data.options);
   const status = await executeRun(projectDir, state, {
     ui: makeUI(flags),
-    options: { ...options(), quiet: Boolean(flags.quiet) },
+    options: state.data.options,
     from: flags.from,
     until: flags.until,
     only: state.data.only,
@@ -147,7 +185,9 @@ async function cmdSurvey(flags) {
   const projectDir = projectDirOf(flags);
   guardProjectDir(projectDir);
   const ui = makeUI(flags);
-  const request = flags._.join(' ').trim() || 'Understand this existing product thoroughly: what it is, how it is built, tested, configured and deployed. No change is requested yet.';
+  const request = flags._.join(' ').trim() || 'Build a concise map of this product: main components, entry points, conventions, and how to build and test it. Sample representative flows. No exhaustive audit or product change is requested.';
+  const unfinished = resumableRun(projectDir, request, flags, ['survey']);
+  if (unfinished) return cmdResume({ ...flags, _: [unfinished.id] });
   const saved = normalizeModes(loadProjectConfig(projectDir).modes ?? {});
   const codexAvailable = Boolean(binaryWorks('codex'));
   const modes = validateModes({
@@ -155,12 +195,17 @@ async function cmdSurvey(flags) {
     ...(codexAvailable ? {} : { directorEngine: 'claude' }),
     ...saved,
     ...modesFromFlags(flags),
-    survey: flags.survey ? String(flags.survey) : 'always',
+    survey: flags.survey ? String(flags.survey) : 'auto',
   });
-  const state = await createRun(projectDir, { request, modes });
-  state.setStatus('running', { existing: true, only: ['survey'] });
-  const status = await executeRun(projectDir, state, { ui, options: { ...options(), quiet: Boolean(flags.quiet) }, only: ['survey'] });
-  return status === 'failed' ? 1 : 0;
+  const unlock = acquireRunLock(projectDir, 'starting survey');
+  try {
+    const state = await createRun(projectDir, { request, modes });
+    state.setStatus('running', { existing: true, only: ['survey'] });
+    state.data.options = runOptions(flags);
+    state.save();
+    const status = await executeRun(projectDir, state, { ui, options: state.data.options, only: ['survey'], lockHeld: true });
+    return status === 'failed' ? 1 : 0;
+  } finally { unlock(); }
 }
 
 function cmdStatus(flags) {
@@ -172,7 +217,7 @@ function cmdStatus(flags) {
   }
   const data = flags._[0] ? runs.find((r) => r.id === flags._[0]) : runs.at(-1);
   if (!data) throw new HarnessError(`No run "${flags._[0]}".`);
-  const state = new RunState(projectDir, data);
+  const state = RunState.load(projectDir, data.id);
   const totals = state.totals();
   const colour = { done: c.green, running: c.cyan, paused: c.yellow, failed: c.red }[data.status] ?? ((s) => s);
   banner(`Run ${data.id}`);
@@ -191,6 +236,16 @@ function cmdStatus(flags) {
   return 0;
 }
 
+function cmdControl(flags, kind) {
+  const projectDir = projectDirOf(flags);
+  const data = flags.run ? RunState.load(projectDir, String(flags.run)).data : latestRun(projectDir);
+  if (!data || data.status === 'done') throw new HarnessError('No unfinished run to control.');
+  const state = new RunState(projectDir, data);
+  sendControl(state, { kind, message: flags._.join(' ') });
+  info(kind === 'pause' ? 'Pause requested. Active agents will stop and retain their progress.' : 'Instruction saved. Active work will stop and continue with it; if the run is stopped, use "harness resume". Completed steps are preserved.');
+  return 0;
+}
+
 async function cmdAsk(flags) {
   const [roleId, ...rest] = flags._;
   const team = loadTeam();
@@ -199,28 +254,53 @@ async function cmdAsk(flags) {
   if (!task) throw new HarnessError('Say what the role should do.');
   const projectDir = projectDirOf(flags);
   guardProjectDir(projectDir);
-  const ui = makeUI(flags);
-  for (const p of buildTeam().problems) warn(p);
-  const saved = loadProjectConfig(projectDir);
-  const codexAvailable = Boolean(binaryWorks('codex'));
-  const modes = validateModes({ ...DEFAULT_MODES, ...(codexAvailable ? {} : { directorEngine: 'claude' }), ...normalizeModes(saved.modes ?? {}), ...modesFromFlags(flags) });
-  fs.mkdirSync(path.join(projectDir, '.harness'), { recursive: true });
-  const state = RunState.create(projectDir, { request: task, modes, docsDir: saved.docsDir ?? 'docs' });
-  state.setStatus('running', { only: ['ask'], phase: 'ask' });
-  const run = new Run({ projectDir, state, team, modes, ui, options: { ...options(), quiet: Boolean(flags.quiet) } });
+  const unfinished = flags.resumeId ? RunState.load(projectDir, flags.resumeId).data : resumableRun(projectDir, task, flags, ['ask']);
+  if (unfinished && (unfinished.askRole ?? unfinished.steps['ask.task']?.role) !== roleId) throw new HarnessError('The unfinished assignment belongs to another role. Use --new-run for a different assignment.');
+  const unlock = acquireRunLock(projectDir, unfinished?.id ?? 'ask');
   try {
-    const report = await run.work({ id: 'ask.task', role: roleId, title: truncate(task, 70), task });
-    state.setStatus('done');
-    console.log(`\n${c.bold('Summary')}\n${report.summary}`);
-    if (report.verification) console.log(`\n${c.bold('Verified')}\n${report.verification}`);
-    if (report.outputs?.length) console.log(`\n${c.bold('Files')}\n${report.outputs.map((o) => `  ${o}`).join('\n')}`);
-    for (const f of report.findings ?? []) console.log(`\n${c.yellow(`[${f.severity}]`)} ${f.title}\n  ${f.details}`);
-    if (report.handoff) console.log(`\n${c.bold('Next')}\n${report.handoff}`);
-    return 0;
-  } catch (err) {
-    state.setStatus('failed', { error: err.message });
-    throw err;
-  }
+    const ui = makeUI(flags);
+    for (const p of buildTeam().problems) warn(p);
+    const saved = loadProjectConfig(projectDir);
+    const codexAvailable = Boolean(binaryWorks('codex'));
+    const modes = validateModes({ ...DEFAULT_MODES, ...(codexAvailable ? {} : { directorEngine: 'claude' }), ...normalizeModes(saved.modes ?? {}), ...modesFromFlags(flags) });
+    fs.mkdirSync(path.join(projectDir, '.harness'), { recursive: true });
+    const state = unfinished ? RunState.load(projectDir, unfinished.id) : RunState.create(projectDir, { request: task, modes, docsDir: saved.docsDir ?? 'docs' });
+    state.data.options = runOptions(flags, state.data.options);
+    state.setStatus('running', { only: ['ask'], phase: 'ask', askRole: roleId });
+    const run = new Run({ projectDir, state, team, modes, ui, options: state.data.options });
+    const stop = () => run.controller.abort('Interrupted by the owner');
+    process.on('SIGINT', stop);
+    process.on('SIGTERM', stop);
+    const watcher = setInterval(() => { try { run.checkControl(); } catch {} }, 300);
+    try {
+      let report;
+      for (;;) {
+        const commands = pendingControl(state);
+        applyControl(state, commands);
+        if (commands.at(-1)?.kind === 'pause') throw new PauseRun('Paused by the owner');
+        try { report = await run.work({ id: 'ask.task', role: roleId, title: truncate(task, 70), task }); break; }
+        catch (err) {
+          if (!(err instanceof PauseRun) || !pendingControl(state).length) throw err;
+          run.controller = new AbortController();
+        }
+      }
+      state.setStatus('done');
+      console.log(`\n${c.bold('Summary')}\n${report.summary}`);
+      if (report.verification) console.log(`\n${c.bold('Verified')}\n${report.verification}`);
+      if (report.outputs?.length) console.log(`\n${c.bold('Files')}\n${report.outputs.map((o) => `  ${o}`).join('\n')}`);
+      for (const f of report.findings ?? []) console.log(`\n${c.yellow(`[${f.severity}]`)} ${f.title}\n  ${f.details}`);
+      if (report.handoff) console.log(`\n${c.bold('Next')}\n${report.handoff}`);
+      return 0;
+    } catch (err) {
+      if (err instanceof PauseRun) { state.setStatus('paused', { pausedReason: err.message }); info(`${err.message}. Continue with harness resume.`); return 0; }
+      state.setStatus('failed', { error: err.message });
+      throw err;
+    } finally {
+      clearInterval(watcher);
+      process.off('SIGINT', stop);
+      process.off('SIGTERM', stop);
+    }
+  } finally { unlock(); }
 }
 
 function cmdTeam(flags) {
@@ -394,7 +474,7 @@ function cmdDoctor() {
 
 export async function main(argv) {
   const [command, ...rest] = argv;
-  const flags = parseArgs(rest, { booleans: ['quiet', 'defaults', 'force', 'verbose', 'noInteractive', 'help'] });
+  const flags = parseArgs(rest, { booleans: ['quiet', 'defaults', 'force', 'verbose', 'noInteractive', 'help', 'newRun', 'redesign'] });
   if (!command || command === 'help' || command === '--help' || command === '-h' || flags.help) {
     console.log(HELP);
     return 0;
@@ -410,6 +490,10 @@ export async function main(argv) {
         return await cmdSurvey(flags);
       case 'status':
         return cmdStatus(flags);
+      case 'steer':
+        return cmdControl(flags, 'steer');
+      case 'pause':
+        return cmdControl(flags, 'pause');
       case 'ask':
         return await cmdAsk(flags);
       case 'team':

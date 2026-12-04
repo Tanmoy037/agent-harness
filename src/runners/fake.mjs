@@ -96,7 +96,7 @@ function decision(spec) {
 }
 
 export async function runFake({ spec, role, cwd, projectDir }) {
-  await new Promise((r) => setTimeout(r, 15));
+  await new Promise((r) => setTimeout(r, Number(process.env.HARNESS_FAKE_DELAY_MS ?? 15)));
   if (spec.kind === 'decision') {
     return { ok: true, structured: decision(spec), sessionId: `fake-${spec.id}`, costUsd: 0, text: '' };
   }

@@ -11,7 +11,7 @@ Engineers who map a codebase before touching it. QA, security and platform who s
 ![Roles](https://img.shields.io/badge/roles-13-4f46e5)
 ![Skills](https://img.shields.io/badge/skills-191-0ea5e9)
 ![Engines](https://img.shields.io/badge/engines-Codex%20%2B%20Claude-111827)
-![Tests](https://img.shields.io/badge/tests-14%20passing-16a34a)
+![Tests](https://img.shields.io/badge/tests-29%20passing-16a34a)
 
 </div>
 
@@ -45,7 +45,7 @@ Most products built by AI agents look the same and break in the same places. Thi
 
 | | |
 |---|---|
-| **Design from evidence** | Before anything is drawn, the designers capture and measure 12 to 20 real, live products that real customers use. Every screen then passes a slop check that knows the tells of generic AI-made design. |
+| **Design from evidence** | Designers reuse existing evidence and study at most three relevant live products when needed. Existing apps retain their design language unless a redesign is requested. Every screen then passes a slop check that knows the tells of generic AI-made design. |
 | **Understand before changing** | On an existing codebase, the engineers first build a knowledge base: the code divided into areas, each surveyed in depth, plus how it is deployed, tested and secured. Everyone works from that map. |
 | **A director who decides** | One agent owns the requirements, reviews every phase, accepts or rejects the product against them, and makes the release call. Work that is not good enough goes back to the role that can fix it. |
 | **A team that learns** | After every run, a retrospective turns what reviews, QA and security found into lessons each role reads before its next job. Your feedback is kept word for word. |
@@ -167,6 +167,50 @@ harness run "what you want built"
 ```
 
 The harness asks how the team should work (see [Modes](#modes)), the director interviews you, and the run begins. Press Ctrl-C at any time; `harness resume` continues from the first unfinished step.
+
+---
+
+## Controlling time, usage, and ongoing work
+
+The specialist team stays intact. Assignments now inspect existing work first, use short handoffs and checkpoints, and have bounded execution windows. Existing products use their current design system; `--redesign` explicitly enables new visual directions. A new product can still receive three design directions.
+
+From another terminal in the product folder, you can redirect or pause the active team:
+
+```bash
+harness steer "Keep the existing design. Focus on CSV export and its tests."
+harness pause
+harness resume
+```
+
+`steer` stops active agent processes and restarts unfinished assignments with the instruction, existing files, and saved session or checkpoint. Completed steps are retained. This is interrupt-and-resume, not text injected into an already running model turn. It does not roll back edits or automatically invalidate completed phases; for a new request affecting finished work, complete or pause the current work and explicitly start a new run. Instructions sent to a stopped run are applied on resume. Use `--run <id>` to address an older run, or `--project <dir>` from another folder. Feedback at interactive approval prompts still uses the prompt itself.
+
+Repeating `harness run "the same request"` continues the latest unfinished matching run, including failed runs. If the latest matching run is already complete, it is reported as complete without starting again. A different request cannot silently restart unfinished work: use `harness resume`, `harness steer`, or explicitly `harness run "new request" --new-run`. `harness survey` reuses an unchanged map; `--survey always` explicitly rebuilds it. Only one harness process may operate on a product at a time.
+
+Session IDs are saved as soon as they arrive. Reports and session IDs can also be recovered from transcripts after a hard interruption. Agents checkpoint completed files, checks, and next actions under `.harness/runs/<id>/checkpoints/`. An interrupted step resumes its bounded session; a new assignment or oversized session starts with the handoff and existing files instead of carrying a huge transcript. Existing deliverables are inspected before being repaired or extended. A blocked or incomplete report pauses the run instead of being recorded as done.
+
+Default execution budgets:
+
+| Control | Default |
+|---|---:|
+| Assignment / survey timeout | 20 / 10 minutes |
+| Claude work / survey / decision turns | 40 / 24 / 16 |
+| Claude context / generated output per invocation | 120,000 / 24,000 tokens |
+| Wall time per run or resume invocation | 90 minutes |
+| Reported Claude API-equivalent usage per invocation | $30 |
+| Survey areas / rounds | At most 4 / 1 |
+| Nested Claude subagents | Disabled |
+
+A budget stop preserves progress and requires an explicit resume; it does not automatically spend another full budget retrying. Configure the limits below or override a run:
+
+```bash
+harness resume --max-cost 15 --max-minutes 45 --step-minutes 12 --max-turns 30
+```
+
+CLI budget overrides are saved for that run. Each explicit resume gets a new execution allowance. Set `--max-cost 0` or `--max-minutes 0` to disable that execution limit. Model choices and effort remain in `team/roles.json`.
+
+Cost totals count the highest reported cumulative cost for each Claude session once, including resumed sessions. Old transcript-backed runs are reconciled on load; old historical `memory/metrics.jsonl` snapshots are not rewritten. These are API list-price estimates, not subscription charges or a measurement of remaining five-hour quota. Cost guards use completed result events, so simultaneous in-flight work can exceed the threshold before stopping. Turn/context/output guards act on emitted Claude messages, so an individual model response can overshoot a limit. Codex currently has time and interruption controls, not Claude's token or cost guards. A killed process without a final usage report can leave usage incomplete until its session reports again.
+
+This approach follows Anthropic's guidance on [incremental work with persistent progress records](https://www.anthropic.com/research/effective-harnesses-for-long-running-agents) and [small, relevant context with focused specialist handoffs](https://www.anthropic.com/research/effective-context-engineering-for-ai-agents). Savings and output quality still need measurement on real projects; the regression tests exercise orchestration without consuming model quota.
 
 ---
 
@@ -328,11 +372,20 @@ Optional settings go in `harness.config.json` at the root:
 ```json
 {
   "options": {
-    "stepTimeoutMin": 120,
+    "stepTimeoutMin": 20,
+    "surveyTimeoutMin": 10,
+    "maxTurns": 40,
+    "surveyMaxTurns": 24,
+    "decisionMaxTurns": 16,
+    "maxContextTokens": 120000,
+    "maxOutputTokens": 24000,
+    "maxRunCostUsd": 30,
+    "maxRunMinutes": 90,
+    "allowSubagents": false,
     "reviewRounds": 2,
     "verifyLoops": 3,
-    "maxAreas": 16,
-    "surveyRounds": 2
+    "maxAreas": 4,
+    "surveyRounds": 1
   }
 }
 ```
