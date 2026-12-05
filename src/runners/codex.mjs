@@ -101,7 +101,7 @@ export async function runCodex({
   });
 
   if (proc.timedOut || proc.interrupted) {
-    return { ok: false, paused: true, sessionId, text: lastMessage, error: proc.stopReason ?? 'Time budget reached' };
+    return { ok: false, paused: true, budgetStop: !signal?.aborted, sessionId, text: lastMessage, error: proc.stopReason ?? 'Time budget reached' };
   }
   if (proc.code !== 0 || (failure && !lastMessage)) {
     return {

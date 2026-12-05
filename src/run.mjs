@@ -27,11 +27,14 @@ const DEFAULT_OPTIONS = {
   intakeRounds: 3,
   surveyRounds: 1,
   maxAreas: 4,
-  maxTurns: 40,
-  surveyMaxTurns: 24,
-  decisionMaxTurns: 16,
-  maxContextTokens: 120000,
-  maxOutputTokens: 24000,
+  // Task complexity varies too much for a universal turn/output cutoff. Keep
+  // these opt-in; compact context instead of interrupting ordinary progress.
+  maxTurns: 0,
+  surveyMaxTurns: null,
+  decisionMaxTurns: null,
+  autoCompactTokens: 100000,
+  maxContextTokens: 0,
+  maxOutputTokens: 0,
   maxRunCostUsd: 30,
   maxRunMinutes: 90,
   allowSubagents: false,
@@ -64,7 +67,7 @@ export class Run {
     this.startCost = state.totals().costUsd;
   }
 
-  checkControl() {
+  checkControl(launch = false) {
     if (this.controller.signal.aborted) throw new PauseRun(String(this.controller.signal.reason));
     if (pendingControl(this.state).length) {
       this.controller.abort('Owner instruction received');
@@ -78,6 +81,9 @@ export class Run {
       this.controller.abort('Run time budget reached. Progress is saved; resume when ready.');
       throw new PauseRun(String(this.controller.signal.reason));
     }
+    // A local assignment limit prevents more launches but lets already-running
+    // colleagues finish and save their reports. Owner/global stops still abort all.
+    if (launch && this.assignmentPauseReason) throw new PauseRun(this.assignmentPauseReason);
   }
 
   checkpointFile(id) {
@@ -218,7 +224,7 @@ export class Run {
       const settingsFile = path.join(this.state.dir, 'settings', `${stepId.replace(/[^a-zA-Z0-9._-]+/g, '_')}.json`);
       writeJson(settingsFile, perms.settings);
       return this.claudeSlots.run(() => {
-        this.checkControl();
+        this.checkControl(true);
         return runClaude({
           prompt,
           cwd,
@@ -238,7 +244,8 @@ export class Run {
           timeoutMs,
           signal: this.controller.signal,
           onProgress,
-          maxTurns: spec.kind === 'decision' ? this.options.decisionMaxTurns : (spec.id.startsWith('survey.') ? this.options.surveyMaxTurns : this.options.maxTurns),
+          maxTurns: (spec.kind === 'decision' ? this.options.decisionMaxTurns : (spec.id.startsWith('survey.') ? this.options.surveyMaxTurns : null)) ?? this.options.maxTurns,
+          autoCompactTokens: this.options.autoCompactTokens,
           maxContextTokens: this.options.maxContextTokens,
           maxOutputTokens: this.options.maxOutputTokens,
           allowSubagents: this.options.allowSubagents,
@@ -249,7 +256,7 @@ export class Run {
     const perms = codexPermissions({ access: this.modes.access, write: spec.kind !== 'decision' });
     const schemaFile = writeSchemaFile(path.join(this.state.dir, 'schemas'), spec.schemaName ?? (spec.schema ? stepId.replace(/[^a-zA-Z0-9]+/g, '_') : 'work_report'), schema);
     return this.codexSlots.run(() => {
-      this.checkControl();
+      this.checkControl(true);
       return runCodex({
         prompt,
         roleDir: codexRoleDir(role.id),
@@ -273,7 +280,7 @@ export class Run {
 
   /** Run one step to a structured result, with one retry and the question-answer loop. */
   async exec(spec) { // synup-ignore: method name, not eval/exec
-    this.checkControl();
+    this.checkControl(true);
     const done = this.state.step(spec.id);
     if (done?.status === 'done') {
       const missing = (spec.deliver ?? []).map((p) => p.split(' ')[0])
@@ -294,7 +301,8 @@ export class Run {
     if (done?.sessionId && done.engine === engine.kind) resume = done.sessionId; // interrupted step: pick the session back up
     // New assignments use the previous short report and files, not a growing transcript.
     // Interrupted assignments resume only while the saved context remains bounded.
-    if (resume && this.options.maxContextTokens && (done.contextTokens ?? this.state.data.sessions?.[resume]?.contextTokens ?? 0) >= this.options.maxContextTokens * 0.8) resume = null;
+    const resumeContextLimit = this.options.maxContextTokens || this.options.autoCompactTokens;
+    if (resume && resumeContextLimit && (done.contextTokens ?? this.state.data.sessions?.[resume]?.contextTokens ?? 0) >= resumeContextLimit * 0.8) resume = null;
     fs.mkdirSync(path.dirname(this.checkpointFile(spec.id)), { recursive: true });
     this.state.setStep(spec.id, { status: 'running', role: role.id, title: spec.title, engine: engine.kind, startedAt: new Date().toISOString() });
 
@@ -324,7 +332,10 @@ export class Run {
       if (res.paused || this.controller.signal.aborted) {
         if (res.structured) this.state.setStep(spec.id, { report: res.structured });
         this.state.setStep(spec.id, { status: 'paused', steeringPending: pendingControl(this.state).some((c) => c.kind === 'steer'), error: res.error ?? String(this.controller.signal.reason) });
-        if (!this.controller.signal.aborted) this.controller.abort(res.error);
+        if (!this.controller.signal.aborted) {
+          if (res.budgetStop) this.assignmentPauseReason = res.error;
+          else this.controller.abort(res.error);
+        }
         throw new PauseRun(res.error ?? String(this.controller.signal.reason));
       }
 
@@ -371,6 +382,8 @@ export class Run {
     }
     this.state.setStep(spec.id, {
       status: 'done',
+      error: undefined,
+      steeringPending: false,
       report,
       sessionId: res.sessionId,
       endedAt: new Date().toISOString(),

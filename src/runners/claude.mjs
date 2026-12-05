@@ -57,13 +57,15 @@ export async function runClaude({
   timeoutMs,
   signal,
   onProgress,
-  maxTurns = 40,
-  maxContextTokens = 120000,
-  maxOutputTokens = 24000,
+  maxTurns = 0,
+  autoCompactTokens = 100000,
+  maxContextTokens = 0,
+  maxOutputTokens = 0,
   allowSubagents = false,
   bin = 'claude',
 }) {
   const args = ['-p', '--model', model, '--effort', effort, '--output-format', 'stream-json', '--verbose'];
+  if (autoCompactTokens) args.push('--autocompact', String(autoCompactTokens));
   if (pluginDir) args.push('--plugin-dir', pluginDir);
   if (systemPromptFile) args.push('--append-system-prompt-file', systemPromptFile);
   if (permissionMode) args.push('--permission-mode', permissionMode);
@@ -124,7 +126,7 @@ export async function runClaude({
   });
 
   if (proc.interrupted || proc.timedOut) {
-    return { ok: false, paused: true, sessionId, contextTokens, outputTokens, turns, error: proc.stopReason ?? 'Time budget reached', text: lastText };
+    return { ok: false, paused: true, budgetStop: !signal?.aborted, sessionId, contextTokens, outputTokens, turns, error: proc.stopReason ?? 'Time budget reached', text: lastText };
   }
   if (!result) {
     return {

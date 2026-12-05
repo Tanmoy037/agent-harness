@@ -55,7 +55,7 @@ ${c.bold('Run control')}
   --max-cost <USD>                        API-equivalent budget per execution (default: 30; 0 disables)
   --max-minutes <minutes>                Wall-time budget per execution (default: 90; 0 disables)
   --step-minutes <minutes>               Maximum time per assignment (default: 20)
-  --max-turns <turns>                    Maximum Claude turns per work assignment (default: 40)
+  --max-turns <turns>                    Optional Claude turn cap for every role (default: 0, disabled)
   --redesign                              Explore a new visual direction for an existing product
 `;
 
@@ -66,8 +66,12 @@ function runOptions(flags, saved = {}) {
   for (const [flag, key] of Object.entries({ maxCost: 'maxRunCostUsd', maxMinutes: 'maxRunMinutes', stepMinutes: 'stepTimeoutMin', maxTurns: 'maxTurns' })) {
     if (flags[flag] === undefined) continue;
     const value = Number(flags[flag]);
-    if (!Number.isFinite(value) || value < 0 || (['stepMinutes', 'maxTurns'].includes(flag) && value === 0)) throw new HarnessError(`Invalid --${flag}: use a positive number (budgets also accept 0).`);
+    if (!Number.isFinite(value) || value < 0 || (flag === 'stepMinutes' && value === 0) || (flag === 'maxTurns' && !Number.isInteger(value))) throw new HarnessError(`Invalid --${flag}: use a positive number (budgets and turn caps also accept 0; turns must be whole numbers).`);
     out[key] = value;
+  }
+  if (flags.maxTurns !== undefined) {
+    out.decisionMaxTurns = out.maxTurns;
+    out.surveyMaxTurns = out.maxTurns;
   }
   if (flags.redesign !== undefined) out.redesign = Boolean(flags.redesign);
   return out;
@@ -282,6 +286,7 @@ async function cmdAsk(flags) {
         catch (err) {
           if (!(err instanceof PauseRun) || !pendingControl(state).length) throw err;
           run.controller = new AbortController();
+          run.assignmentPauseReason = null;
         }
       }
       state.setStatus('done');

@@ -195,6 +195,7 @@ async function executeLocked(projectDir, state, { ui, options = {}, from, until,
           applyControl(state, commands);
           if (commands.at(-1).kind === 'pause') throw new PauseRun('Paused by the owner.');
           run.controller = new AbortController();
+          run.assignmentPauseReason = null;
           info('Owner instructions received. Continuing from saved work with the updated direction.');
           index--;
           continue;

@@ -13,6 +13,8 @@ const tmp = (name) => fs.mkdtempSync(path.join(os.tmpdir(), `harness-${name}-`))
 // Memory must never be written into the real team memory by a test.
 const MEM = tmp('mem');
 process.env.HARNESS_MEMORY_DIR = MEM;
+// Tests must not rebuild the plugins an owner's active agents are reading.
+process.env.HARNESS_BUILD_DIR = tmp('team-build');
 
 // Tests must not depend on the machine's git setup (commit signing, global hooks, templates).
 const GITCONFIG = path.join(tmp('gitconfig'), 'config');
@@ -651,4 +653,54 @@ test('worktree setup reuses an empty failed-creation directory and rejects a wro
   await gitlib.addWorktree(dir, worktree, 'harness-tasks/run/build/task', await gitlib.head(dir));
   await assert.rejects(gitlib.addWorktree(dir, worktree, 'different-task', await gitlib.head(dir)), /expected branch different-task/);
   assert.equal(fs.readFileSync(path.join(worktree, 'partial.txt'), 'utf8'), 'Uncommitted progress');
+});
+
+test('default Claude execution finishes beyond the old turn, context, and output thresholds', async () => {
+  const dir = tmp('no-artificial-pause');
+  const bin = mockClaude(dir, `
+    const args = process.argv.slice(2);
+    if (args[args.indexOf('--autocompact') + 1] !== '100000') process.exit(9);
+    for (let i = 0; i < 50; i++) console.log(JSON.stringify({ type: 'assistant', session_id: 'finishing', message: { id: 'm' + i, usage: { input_tokens: 130000, output_tokens: 600 }, content: [] } }));
+    console.log(JSON.stringify({ type: 'result', session_id: 'finishing', is_error: false, num_turns: 50, total_cost_usd: 1, structured_output: ${JSON.stringify(reportDone)} }));
+  `);
+  const res = await runClaude({ bin, cwd: dir, prompt: 'Finish the review', logFile: path.join(dir, 'log'), timeoutMs: 5000 });
+  assert.equal(res.ok, true);
+  assert.equal(res.paused, undefined);
+  assert.equal(res.turns, 50);
+  assert.equal(res.structured.status, 'done');
+});
+
+test('an explicit local limit lets active colleagues finish while blocking more launches', async () => {
+  const run = testRun('local-budget');
+  let calls = 0;
+  let finishColleague;
+  run.invoke = async (spec) => {
+    calls++;
+    if (spec.id === 'limited') return { ok: false, paused: true, budgetStop: true, error: 'Turn budget reached (16 turns)' };
+    await new Promise((resolve) => { finishColleague = resolve; });
+    assert.equal(run.controller.signal.aborted, false);
+    return { ok: true, structured: reportDone };
+  };
+  const limited = run.work({ id: 'limited', role: 'staff-engineer', title: 'Limited', task: 'Review' });
+  const colleague = run.work({ id: 'colleague', role: 'senior-engineer', title: 'Colleague', task: 'Finish' });
+  await assert.rejects(limited, PauseRun);
+  finishColleague();
+  await colleague;
+  assert.equal(run.state.step('colleague').status, 'done');
+  assert.equal(run.controller.signal.aborted, false);
+  await assert.rejects(run.work({ id: 'queued', role: 'staff-engineer', title: 'Queued', task: 'Wait' }), PauseRun);
+  assert.equal(calls, 2);
+});
+
+test('--max-turns applies to reviews and surveys too, and zero disables saved caps', () => {
+  const dir = tmp('turn-override');
+  const prepared = harness(['run', 'Fix export', '--project', dir, '--defaults', '--no-interactive', '--quiet', '--max-turns', '80', '--until', 'intake']);
+  assert.equal(prepared.status, 0, prepared.stdout + prepared.stderr);
+  const id = fs.readdirSync(path.join(dir, '.harness', 'runs'))[0];
+  let state = RunState.load(dir, id);
+  for (const key of ['maxTurns', 'decisionMaxTurns', 'surveyMaxTurns']) assert.equal(state.data.options[key], 80);
+  const resumed = harness(['resume', '--project', dir, '--no-interactive', '--quiet', '--max-turns', '0', '--until', 'intake']);
+  assert.equal(resumed.status, 0, resumed.stdout + resumed.stderr);
+  state = RunState.load(dir, id);
+  for (const key of ['maxTurns', 'decisionMaxTurns', 'surveyMaxTurns']) assert.equal(state.data.options[key], 0);
 });

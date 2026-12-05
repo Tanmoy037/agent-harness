@@ -13,7 +13,7 @@ import { HARNESS_HOME, readJson, readText, writeJson, writeText, HarnessError } 
 
 export const TEAM_DIR = path.join(HARNESS_HOME, 'team');
 export const SKILLS_DIR = path.join(HARNESS_HOME, 'skills');
-export const BUILD_DIR = path.join(HARNESS_HOME, 'build');
+export const BUILD_DIR = process.env.HARNESS_BUILD_DIR ? path.resolve(process.env.HARNESS_BUILD_DIR) : path.join(HARNESS_HOME, 'build');
 
 /** Later sources win, so the team's own skills override a vendored skill of the same name. */
 const SKILL_ROOTS = ['vendor', 'learned', 'custom'];

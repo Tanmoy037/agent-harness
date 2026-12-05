@@ -11,7 +11,7 @@ Engineers who map a codebase before touching it. QA, security and platform who s
 ![Roles](https://img.shields.io/badge/roles-13-4f46e5)
 ![Skills](https://img.shields.io/badge/skills-191-0ea5e9)
 ![Engines](https://img.shields.io/badge/engines-Codex%20%2B%20Claude-111827)
-![Tests](https://img.shields.io/badge/tests-32%20passing-16a34a)
+![Tests](https://img.shields.io/badge/tests-35%20passing-16a34a)
 
 </div>
 
@@ -193,22 +193,23 @@ Default execution budgets:
 | Control | Default |
 |---|---:|
 | Assignment / survey timeout | 20 / 10 minutes |
-| Claude work / survey / decision turns | 40 / 24 / 16 |
-| Claude context / generated output per invocation | 120,000 / 24,000 tokens |
+| Claude turn and output cutoffs | Disabled by default; opt-in |
+| Claude automatic context compaction | 100,000 tokens |
+| Hard context cutoff | Disabled by default; opt-in |
 | Wall time per run or resume invocation | 90 minutes |
 | Reported Claude API-equivalent usage per invocation | $30 |
 | Survey areas / rounds | At most 4 / 1 |
 | Nested Claude subagents | Disabled |
 
-A budget stop preserves progress and requires an explicit resume; it does not automatically spend another full budget retrying. Configure the limits below or override a run:
+Claude compacts context automatically instead of stopping routine work at arbitrary turn or output thresholds. Time and reported-cost safeguards remain enabled. An explicit local assignment limit stops new launches but allows already-running colleagues to finish and save their results; it no longer cancels the whole team. Owner stops and execution-wide limits still stop all agents. A budget stop preserves progress and requires an explicit resume. Configure the limits below or override a run:
 
 ```bash
 harness resume --max-cost 15 --max-minutes 45 --step-minutes 12 --max-turns 30
 ```
 
-CLI budget overrides are saved for that run. Each explicit resume gets a new execution allowance. Set `--max-cost 0` or `--max-minutes 0` to disable that execution limit. Model choices and effort remain in `team/roles.json`.
+CLI budget overrides are saved for that run. Each explicit resume gets a new execution allowance. Set `--max-cost 0` or `--max-minutes 0` to disable that execution limit. `--max-turns N` applies to work, reviews, and surveys; `--max-turns 0` clears saved turn caps for all three. A running process keeps its loaded settings, so restart it once with Ctrl-C and `harness resume --max-turns 0` to adopt this policy. Model choices and effort remain in `team/roles.json`.
 
-Cost totals count the highest reported cumulative cost for each Claude session once, including resumed sessions. Old transcript-backed runs are reconciled on load; old historical `memory/metrics.jsonl` snapshots are not rewritten. These are API list-price estimates, not subscription charges or a measurement of remaining five-hour quota. Cost guards use completed result events, so simultaneous in-flight work can exceed the threshold before stopping. Turn/context/output guards act on emitted Claude messages, so an individual model response can overshoot a limit. Codex currently has time and interruption controls, not Claude's token or cost guards. A killed process without a final usage report can leave usage incomplete until its session reports again.
+Cost totals count the highest reported cumulative cost for each Claude session once, including resumed sessions. Old transcript-backed runs are reconciled on load; old historical `memory/metrics.jsonl` snapshots are not rewritten. These are API list-price estimates, not subscription charges or a measurement of remaining five-hour quota. Cost guards use completed result events, so simultaneous in-flight work can exceed the threshold before stopping. Opt-in turn/context/output guards act on emitted Claude messages, so an individual model response can overshoot a limit. Codex currently has time and interruption controls, not Claude's token or cost guards. A killed process without a final usage report can leave usage incomplete until its session reports again.
 
 This approach follows Anthropic's guidance on [incremental work with persistent progress records](https://www.anthropic.com/research/effective-harnesses-for-long-running-agents) and [small, relevant context with focused specialist handoffs](https://www.anthropic.com/research/effective-context-engineering-for-ai-agents). Savings and output quality still need measurement on real projects; the regression tests exercise orchestration without consuming model quota.
 
@@ -374,11 +375,12 @@ Optional settings go in `harness.config.json` at the root:
   "options": {
     "stepTimeoutMin": 20,
     "surveyTimeoutMin": 10,
-    "maxTurns": 40,
-    "surveyMaxTurns": 24,
-    "decisionMaxTurns": 16,
-    "maxContextTokens": 120000,
-    "maxOutputTokens": 24000,
+    "maxTurns": 0,
+    "surveyMaxTurns": null,
+    "decisionMaxTurns": null,
+    "autoCompactTokens": 100000,
+    "maxContextTokens": 0,
+    "maxOutputTokens": 0,
     "maxRunCostUsd": 30,
     "maxRunMinutes": 90,
     "allowSubagents": false,
@@ -402,7 +404,7 @@ Models are set in `team/roles.json` under `engines`. The Codex model is left uns
 npm test
 ```
 
-runs unit tests and a full pipeline with stand-in agents (`HARNESS_FAKE_AGENTS=1`). No model is called, but git, worktrees, merge conflicts, review loops, approval pauses, resume and memory are exercised for real. The tests use their own git config, so commit signing and global hooks on your machine do not affect them (and never ask for your key).
+runs unit tests and a full pipeline with stand-in agents (`HARNESS_FAKE_AGENTS=1`). No model is called, but git, worktrees, merge conflicts, review loops, approval pauses, resume and memory are exercised for real. The tests use temporary plugin-build and memory directories so they do not rebuild an active team's plugins. They also use their own git config, so commit signing and global hooks on your machine do not affect them (and never ask for your key).
 
 <details>
 <summary><b>Commit signing</b></summary>
