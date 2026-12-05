@@ -47,7 +47,7 @@ const lesson = obj({
 
 /** What every working agent returns at the end of an assignment. */
 export const WORK_REPORT = obj({
-  status: { type: 'string', enum: ['done', 'needs_input', 'blocked'] },
+  status: { type: 'string', enum: ['done', 'in_progress', 'needs_input', 'blocked'] },
   summary: str,
   outputs: strList,
   verification: str,

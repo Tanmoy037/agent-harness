@@ -27,7 +27,7 @@ Documents exist to be acted on by a teammate. Lead with the decision or the find
 
 Every working step ends with a report in the required format. The harness and the director act on it literally, so each field must be true.
 
-- **status**: `done` when the assignment is complete and verified. `needs_input` when you stopped because you need an answer (see below); put the questions in `questions`. `blocked` when something outside your control prevents completion, such as a missing credential or a refused action; say exactly what is needed in `handoff`. Work that is partly finished is not `done`: say what remains.
+- **status**: `done` when the assignment is complete and verified. Continue ordinary remaining work yourself; if you must return a partial result, use `in_progress`, save a checkpoint and give the next concrete action. The harness can continue it automatically, subject to bounded retries and execution budgets. `needs_input` when you stopped because you need an answer (see below); put the questions in `questions`. `blocked` when something outside your control prevents completion, such as a missing credential, an unmerged dependency or a refused action; finish independent work first and say exactly what is needed in `handoff`. Work that is partly finished is not `done`.
 - **summary**: what you did and what you concluded, in a few sentences a busy reader can act on.
 - **outputs**: every file you created or changed that a teammate needs to know about, as paths.
 - **verification**: what you actually ran or checked, and the result: commands, test counts, pages opened, sources read. Separate what you verified from what you assume. Never claim something passed that you did not see pass. If you verified nothing, say so.

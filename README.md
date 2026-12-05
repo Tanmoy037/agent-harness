@@ -11,7 +11,7 @@ Engineers who map a codebase before touching it. QA, security and platform who s
 ![Roles](https://img.shields.io/badge/roles-13-4f46e5)
 ![Skills](https://img.shields.io/badge/skills-191-0ea5e9)
 ![Engines](https://img.shields.io/badge/engines-Codex%20%2B%20Claude-111827)
-![Tests](https://img.shields.io/badge/tests-35%20passing-16a34a)
+![Tests](https://img.shields.io/badge/tests-41%20passing-16a34a)
 
 </div>
 
@@ -186,7 +186,9 @@ harness resume
 
 Repeating `harness run "the same request"` continues the latest unfinished matching run, including failed runs. If the latest matching run is already complete, it is reported as complete without starting again. A different request cannot silently restart unfinished work: use `harness resume`, `harness steer`, or explicitly `harness run "new request" --new-run`. `harness survey` reuses an unchanged map; `--survey always` explicitly rebuilds it. Only one harness process may operate on a product at a time.
 
-Session IDs are saved as soon as they arrive. Reports and session IDs can also be recovered from transcripts after a hard interruption. Agents checkpoint completed files, checks, and next actions under `.harness/runs/<id>/checkpoints/`. An interrupted step resumes its bounded session; a new assignment or oversized session starts with the handoff and existing files instead of carrying a huge transcript. Existing deliverables are inspected before being repaired or extended. A blocked or incomplete report pauses the run instead of being recorded as done.
+Session IDs are saved as soon as they arrive. Reports and session IDs can also be recovered from transcripts after a hard interruption. Agents checkpoint completed files, checks, and next actions under `.harness/runs/<id>/checkpoints/`. An interrupted step resumes its bounded session; a new assignment or oversized session starts with the handoff and existing files instead of carrying a huge transcript. Existing deliverables are inspected before being repaired or extended.
+
+Ordinary unfinished work is reported as `in_progress` and gets up to two automatic continuations per assignment invocation, within the same execution cost and time allowance. A genuine `blocked` report parks that task while independent build tasks continue; it does not cancel teammates or count as completion. Once ready tasks finish, a parked task gets one retry if teammates merged new work since it started. Resuming an unfinished task preserves its local changes in a checkpoint commit and merges current integration code into its worktree, resolving conflicts through the staff engineer. Unchanged blockers, dependency deadlocks and exhausted continuations still pause with saved reports; the harness never treats failing acceptance checks as passed.
 
 Default execution budgets:
 

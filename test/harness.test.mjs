@@ -704,3 +704,135 @@ test('--max-turns applies to reviews and surveys too, and zero disables saved ca
   state = RunState.load(dir, id);
   for (const key of ['maxTurns', 'decisionMaxTurns', 'surveyMaxTurns']) assert.equal(state.data.options[key], 0);
 });
+
+
+test('unfinished work continues from saved handoff and rotates oversized context', async () => {
+  for (const contextTokens of [1000, 150000]) {
+    const run = testRun('continue-work');
+    let calls = 0;
+    run.invoke = async (spec, role, engine, prompt, opts) => {
+      if (++calls === 1) return { ok: true, sessionId: 'ongoing', contextTokens, costUsd: 1, structured: { ...reportDone, status: 'in_progress', handoff: 'Only screenshots remain; unit checks passed.' } };
+      assert.equal(opts.resume, contextTokens < 80000 ? 'ongoing' : null);
+      assert.match(prompt, /Only screenshots remain/);
+      assert.match(prompt, /do not repeat successful checks/);
+      assert.equal(run.state.step(spec.id).report.status, 'in_progress');
+      return { ok: true, sessionId: opts.resume || 'fresh', costUsd: 2, structured: reportDone };
+    };
+    await run.work({ id: 'build.task.ui', role: 'senior-engineer', title: 'UI', task: 'Finish the UI' });
+    assert.equal(calls, 2);
+    assert.equal(run.state.step('build.task.ui').status, 'done');
+    assert.equal(run.state.totals().costUsd, contextTokens < 80000 ? 2 : 3);
+  }
+});
+
+test('automatic continuation is bounded and never marks partial work done', async () => {
+  const run = testRun('continue-bound');
+  let calls = 0;
+  run.invoke = async () => { calls++; return { ok: true, structured: { ...reportDone, status: 'in_progress', handoff: 'Tests remain' } }; };
+  await assert.rejects(run.work({ id: 'partial', role: 'senior-engineer', title: 'Partial', task: 'Finish' }), PauseRun);
+  assert.equal(calls, 3);
+  assert.equal(run.state.step('partial').status, 'paused');
+  assert.equal(run.state.step('partial').continuations, 2);
+  assert.equal(run.controller.signal.aborted, false);
+});
+
+test('automatic continuation respects execution cost and owner steering', async () => {
+  for (const stop of ['cost', 'steer']) {
+    const run = testRun('continue-control');
+    run.options.maxRunCostUsd = 1;
+    let calls = 0;
+    run.invoke = async () => {
+      calls++;
+      if (stop === 'steer') sendControl(run.state, { kind: 'steer', message: 'Stop expanding scope' });
+      return { ok: true, sessionId: 'limited', costUsd: 1, structured: { ...reportDone, status: 'in_progress', handoff: 'Remaining work' } };
+    };
+    await assert.rejects(run.work({ id: 'limited', role: 'senior-engineer', title: 'Limited', task: 'Finish' }), PauseRun);
+    assert.equal(calls, 1);
+    assert.notEqual(run.state.step('limited').status, 'done');
+    assert.equal(run.controller.signal.aborted, true);
+  }
+});
+
+async function schedulerRun(name) {
+  const run = testRun(name);
+  run.modes = { ...run.modes, engineers: 1 };
+  git(run.projectDir, 'init', '-q', '-b', 'main');
+  await gitlib.excludeLocally(run.projectDir, ['.harness/']);
+  git(run.projectDir, 'commit', '-qm', 'Baseline', '--allow-empty');
+  run.state.setStatus('running', { branch: 'main' });
+  return run;
+}
+const schedulerTask = (id, depends_on = []) => ({ id, title: id, description: id, acceptance: 'Verified', depends_on });
+
+test('blocked tasks let independent tasks and their dependents finish without retrying forever', async () => {
+  const { runTasks } = await import('../src/phases/build.mjs');
+  const run = await schedulerRun('park-blocker');
+  let blockedCalls = 0;
+  run.invoke = async (spec, role, engine, prompt, { cwd }) => {
+    if (spec.kind === 'decision') return { ok: true, structured: { verdict: 'approve', required_changes: [] } };
+    assert.notEqual(spec.id, 'build.task.waiting');
+    if (spec.id === 'build.task.blocked') {
+      blockedCalls++;
+      return { ok: true, structured: { ...reportDone, status: 'blocked', handoff: 'Missing external credential' } };
+    }
+    fs.writeFileSync(path.join(cwd, spec.id + '.txt'), 'finished');
+    return { ok: true, structured: reportDone };
+  };
+  await assert.rejects(runTasks(run, [schedulerTask('blocked'), schedulerTask('independent'), schedulerTask('next', ['independent']), schedulerTask('waiting', ['blocked'])], { prefix: 'build' }), /Independent work is saved/);
+  assert.deepEqual(run.state.get('build.merged'), ['independent', 'next']);
+  assert.equal(blockedCalls, 2, 'retry once after merges, never on unchanged state');
+  assert.equal(run.controller.signal.aborted, false);
+  assert.equal(run.state.step('build.task.blocked').status, 'paused');
+});
+
+test('blocked task retries with merged dependency code, preserving progress and resolving conflicts', async () => {
+  const { runTasks } = await import('../src/phases/build.mjs');
+  for (const conflict of [false, true]) {
+    const run = await schedulerRun('retry-dependency');
+    fs.writeFileSync(path.join(run.projectDir, 'shared.txt'), 'base');
+    await gitlib.commitAll(run.projectDir, 'Shared baseline');
+    let calls = 0;
+    let resolutions = 0;
+    run.invoke = async (spec, role, engine, prompt, { cwd }) => {
+      if (spec.kind === 'decision') return { ok: true, structured: { verdict: 'approve', required_changes: [] } };
+      if (spec.id.startsWith('build.sync.')) {
+        resolutions++;
+        assert.equal(conflict, true);
+        assert.equal(await gitlib.mergeInProgress(cwd), true);
+        assert.match(git(cwd, 'diff', '--name-only', '--diff-filter=U'), /shared.txt/);
+        fs.writeFileSync(path.join(cwd, 'shared.txt'), 'consumer and timer');
+        git(cwd, 'add', 'shared.txt');
+      } else if (spec.id === 'build.task.consumer') {
+        calls++;
+        if (calls === 1) {
+          fs.writeFileSync(path.join(cwd, 'saved-progress.txt'), 'keep me');
+          if (conflict) fs.writeFileSync(path.join(cwd, 'shared.txt'), 'consumer');
+          return { ok: true, structured: { ...reportDone, status: 'blocked', handoff: 'Waiting for timer presets' } };
+        }
+        assert.equal(fs.readFileSync(path.join(cwd, 'saved-progress.txt'), 'utf8'), 'keep me');
+        assert.equal(fs.readFileSync(path.join(cwd, 'timer-presets.txt'), 'utf8'), '10 min');
+        assert.equal(fs.readFileSync(path.join(cwd, 'shared.txt'), 'utf8'), conflict ? 'consumer and timer' : 'base');
+        assert.equal(await gitlib.mergeInProgress(cwd), false);
+        assert.match(git(cwd, 'log', '--oneline'), /checkpoint consumer before updating dependencies/);
+      } else {
+        fs.writeFileSync(path.join(cwd, 'timer-presets.txt'), '10 min');
+        if (conflict) fs.writeFileSync(path.join(cwd, 'shared.txt'), 'timer');
+      }
+      return { ok: true, structured: reportDone };
+    };
+    await runTasks(run, [schedulerTask('consumer'), schedulerTask('timer')], { prefix: 'build' });
+    assert.equal(calls, 2);
+    assert.equal(resolutions, conflict ? 1 : 0);
+    assert.deepEqual(run.state.get('build.merged'), ['timer', 'consumer']);
+    assert.equal(fs.readFileSync(path.join(run.projectDir, 'saved-progress.txt'), 'utf8'), 'keep me');
+  }
+});
+
+test('resumed Codex runs refresh old work-report schemas', async () => {
+  const { writeSchemaFile } = await import('../src/runners/codex.mjs');
+  const { WORK_REPORT } = await import('../src/schemas.mjs');
+  const dir = tmp('schema-refresh');
+  const file = writeSchemaFile(dir, 'work_report', { old: true });
+  assert.equal(writeSchemaFile(dir, 'work_report', WORK_REPORT), file);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file)), WORK_REPORT);
+});

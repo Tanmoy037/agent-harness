@@ -105,7 +105,7 @@ export async function initRepo(dir) {
 export async function commitAll(dir, message) {
   await must(dir, ['add', '-A']);
   const staged = await git(dir, ['diff', '--cached', '--quiet']);
-  if (staged.ok) return null; // exit 0 means no staged changes
+  if (staged.ok && !(await mergeInProgress(dir))) return null; // an identical-tree merge still needs a commit
   const id = await identityArgs(dir);
   const r = await signedOrUnsigned(dir, [...id, 'commit', '-q', '--no-verify', '-m', message]);
   if (!r.ok) throw new Error(`git commit failed in ${dir}: ${r.stderr || r.stdout}`);

@@ -15,8 +15,12 @@ import { pendingControl } from './control.mjs';
 /** The run cannot continue right now, but nothing is lost: `harness resume` picks it up. */
 export class PauseRun extends Error {}
 
+/** An unfinished assignment does not cancel independent colleagues. */
+export class AssignmentPaused extends PauseRun {}
+
 const LIMIT_PATTERN = /(usage|session|weekly|rate)[ -]limit|hit your limit|quota|overloaded|too many requests/i;
 const MAX_QUESTION_ROUNDS = 2;
+const MAX_CONTINUATIONS = 2;
 
 const DEFAULT_OPTIONS = {
   stepTimeoutMin: 20,
@@ -143,6 +147,7 @@ export class Run {
       'Answer the specific assignment. Search for symbols and read targeted ranges; do not dump directories, whole large files, generated assets, lockfiles, vendor code, or full logs into context. Start with a representative example and expand only for a concrete unanswered question.',
       'Keep handoffs concise: decisions, file/symbol references, verification results, and remaining work. Do not copy source code into reports. Read only relevant sections of listed documents. Do not run unrelated audits, research, redesigns or tests.',
       'Stop when the assignment and its relevant checks are complete. Additional polish or unrelated defects go in the handoff, not another work loop.',
+      'Finish ordinary remaining work (implementation, tests, browser checks, screenshots) yourself. If returning before completion, use status in_progress with a precise next action; the harness can continue from your checkpoint. Reserve blocked for a concrete obstacle you cannot resolve within your authority, and identify the missing dependency or access. Complete all independent work before reporting blocked. Never mark unfinished or unverified acceptance criteria done.',
       this.options.allowSubagents ? 'Delegate only a narrow, independent question; require a short answer.' : 'The harness assigns specialists. Do not spawn nested agents or invoke another model CLI.',
       spec.kind === 'decision' ? 'Return a concise decision; do not create checkpoints or edit files.' : `Checkpoint: ${checkpoint}. Update this short file after each meaningful milestone (at least every five tool calls): completed work, exact files, checks already run and results, remaining work, next action. Keep it under 40 lines. Write partial deliverables early so an interruption loses no completed work.`,
       `This assignment has a bounded execution window (at most ${spec.id.startsWith('survey.') ? this.options.surveyTimeoutMin : this.options.stepTimeoutMin} minutes). Prefer a useful, accurate scoped result over exhaustive coverage. Mark unknowns explicitly.`);
@@ -315,7 +320,14 @@ export class Run {
     let cost = done?.costUsd ?? 0;
     let elapsed = done?.durationMs ?? 0;
     let questionRounds = 0;
+    let continuations = 0;
     for (let attempt = 0; ; attempt++) {
+      try {
+        this.checkControl(true);
+      } catch (error) {
+        this.state.setStep(spec.id, { status: 'paused', error: error.message });
+        throw error;
+      }
       this.state.setStep(spec.id, { invocations: (this.state.step(spec.id)?.invocations ?? 0) + 1 });
       const sessionCosts = Object.fromEntries(Object.entries(this.state.data.sessions ?? {}).map(([id, s]) => [id, s.costUsd ?? 0]));
       res = await this.invoke(spec, role, engine, prompt, { resume, cwd, port, attempt });
@@ -362,6 +374,19 @@ export class Run {
 
       // An agent may stop to ask. The director answers what it can; the owner is asked only what only they can decide.
       const report = res.structured;
+      // Save before any follow-up so an interruption cannot discard the handoff.
+      this.state.setStep(spec.id, { report });
+      if (spec.kind !== 'decision' && report.status === 'in_progress' && continuations < MAX_CONTINUATIONS) {
+        continuations++;
+        this.state.setStep(spec.id, { continuations: (this.state.step(spec.id)?.continuations ?? 0) + 1 });
+        resume = res.sessionId ?? null;
+        const contextTokens = res.contextTokens ?? this.state.step(spec.id)?.contextTokens ?? 0;
+        if (resumeContextLimit && contextTokens >= resumeContextLimit * 0.8) resume = null;
+        prompt = `Continue this same assignment from the saved checkpoint and existing files. Complete only the remaining work; do not repeat successful checks unless relevant code changed. This is automatic continuation ${continuations}/${MAX_CONTINUATIONS}. If an external dependency prevents completion, report blocked and name it precisely.\n\n${this.buildPrompt(spec, role, engine, cwd, port)}`;
+        this.log(`Continuing ${spec.id} from its checkpoint (${continuations}/${MAX_CONTINUATIONS})`);
+        attempt = -1;
+        continue;
+      }
       if (spec.kind !== 'decision' && report.status === 'needs_input' && report.questions?.length && questionRounds < MAX_QUESTION_ROUNDS) {
         questionRounds++;
         const answers = await this.answerQuestions(role, spec, report.questions, questionRounds);
@@ -377,8 +402,7 @@ export class Run {
     const durationMs = elapsed + Date.now() - started;
     if (spec.kind !== 'decision' && report.status !== 'done') {
       this.state.setStep(spec.id, { status: 'paused', report, durationMs, costUsd: cost });
-      this.controller.abort(`${role.title}: ${report.handoff || report.summary || 'Assignment incomplete'}`);
-      throw new PauseRun(`${role.title}: ${report.handoff || report.summary || 'Assignment incomplete'}`);
+      throw new AssignmentPaused(`${role.title}: ${report.handoff || report.summary || 'Assignment incomplete'}`);
     }
     this.state.setStep(spec.id, {
       status: 'done',

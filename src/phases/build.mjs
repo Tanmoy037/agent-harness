@@ -1,6 +1,7 @@
 import path from 'node:path';
 import fs from 'node:fs';
-import { c, HarnessError } from '../util.mjs';
+import { c, HarnessError, truncate } from '../util.mjs';
+import { AssignmentPaused, PauseRun } from '../run.mjs';
 import { info, warn } from '../ui.mjs';
 import { CODE_REVIEW } from '../schemas.mjs';
 import { getRole, resolveEngine } from '../team.mjs';
@@ -18,27 +19,43 @@ export async function runTasks(run, tasks, { prefix, context = [] }) {
   const { state, modes } = run;
   const merged = new Set(state.get(`${prefix}.merged`, []));
   const running = new Map();
+  const blocked = new Map();
+  const retries = new Set();
   let failure = null;
 
-  const ready = () => tasks.filter((t) => !merged.has(t.id) && !running.has(t.id) && (t.depends_on ?? []).every((d) => merged.has(d)));
+  const ready = () => tasks.filter((t) => !merged.has(t.id) && !running.has(t.id) && !blocked.has(t.id) && (t.depends_on ?? []).every((d) => merged.has(d)));
 
   const start = (task) => {
+    blocked.delete(task.id);
+    const mergedCount = merged.size;
     const p = runTask(run, task, { prefix, context })
       .then(() => {
         merged.add(task.id);
         state.set(`${prefix}.merged`, [...merged]);
       })
       .catch((err) => {
-        failure ??= err;
+        if (err instanceof AssignmentPaused) blocked.set(task.id, { error: err, mergedCount });
+        else failure ??= err;
       })
       .finally(() => running.delete(task.id));
     running.set(task.id, p);
   };
 
   while (merged.size < tasks.length) {
+    // A newly merged colleague may have supplied the missing dependency. Retry
+    // once with that code, never spin on an unchanged checkout or deadlocked DAG.
+    if (!failure && !running.size && !ready().length) {
+      for (const [id, entry] of blocked) {
+        if (merged.size > entry.mergedCount && !retries.has(id)) {
+          retries.add(id);
+          blocked.delete(id);
+        }
+      }
+    }
     if (!failure) for (const task of ready().slice(0, modes.engineers - running.size)) start(task);
     if (!running.size) {
       if (failure) throw failure;
+      if (blocked.size) throw new PauseRun(`Independent work is saved. ${blocked.size} task(s) still need attention:\n${[...blocked].map(([id, entry]) => `- ${id}: ${truncate(entry.error.message, 300)}`).join('\n')}\nSee the task checkpoints and reports for the remaining work.`);
       throw new HarnessError(`No task can start: the remaining tasks depend on tasks that are not in the plan (${tasks.filter((t) => !merged.has(t.id)).map((t) => t.id).join(', ')}).`);
     }
     await Promise.race(running.values());
@@ -58,9 +75,41 @@ async function runTask(run, task, { prefix, context }) {
   let branch = `harness-tasks/${state.id}/${prefix}/${task.id}`;
   const legacyBranch = `harness/${state.id}/${task.id}`;
   const worktree = path.join(harnessDir(projectDir), 'worktrees', state.id, task.id);
+  const buildId = `${prefix}.task.${task.id}`;
   await run.gitLock.run(async () => {
     if (await branchExists(projectDir, legacyBranch)) branch = legacyBranch;
     await addWorktree(projectDir, worktree, branch, await head(projectDir));
+    if (state.step(buildId) && state.step(buildId).status !== 'done') {
+      // Existing worktrees keep their old base. Preserve local progress before
+      // bringing in colleagues' merged changes; otherwise resume sees stale code.
+      let base = await head(projectDir);
+      let conflicts;
+      if (await mergeInProgress(worktree)) {
+        base = (await git(worktree, ['rev-parse', 'MERGE_HEAD'])).stdout;
+        conflicts = (await git(worktree, ['diff', '--name-only', '--diff-filter=U'])).stdout;
+      } else if (!(await git(worktree, ['merge-base', '--is-ancestor', base, 'HEAD'])).ok) {
+        await commitAll(worktree, `[team] checkpoint ${task.id} before updating dependencies`);
+        const result = await mergeBranch(worktree, base, `[team] update ${task.id} with merged dependencies`);
+        if (!result.ok) conflicts = result.conflicts.join('\n');
+      }
+      if (conflicts !== undefined) {
+        const syncId = `${prefix}.sync.${task.id}.${base}`;
+        await run.work({
+          id: syncId,
+          role: 'staff-engineer',
+          title: `Update dependencies: ${task.title}`,
+          cwd: worktree,
+          task: `A merge of integration commit ${base} into task ${task.id} is in progress. Preserve both this task's saved work and the merged teammates' changes. Resolve and stage conflicts, check the affected code, and leave the merge for the harness to commit. Do not abort, switch branches or push. Conflicted files:\n${conflicts || '(resolutions already staged; verify them)'}`,
+        });
+        if ((await git(worktree, ['diff', '--name-only', '--diff-filter=U'])).stdout) {
+          // Invalidate the claimed success, including transcript recovery, so
+          // the next resume actually revisits these unresolved files.
+          state.setStep(syncId, { status: 'paused', steeringPending: true, error: 'Dependency merge still has unresolved conflicts' });
+          throw new AssignmentPaused(`Task ${task.id} still has dependency merge conflicts; resolutions are saved in ${worktree}.`);
+        }
+        await commitAll(worktree, `[team] update ${task.id} with merged dependencies`);
+      }
+    }
   });
 
   const taskText = [
@@ -72,7 +121,6 @@ async function runTask(run, task, { prefix, context }) {
     task.files?.length ? `\nMain files: ${task.files.join(', ')}` : '',
   ].join('\n');
 
-  const buildId = `${prefix}.task.${task.id}`;
   await run.work({
     id: buildId,
     role: owner,

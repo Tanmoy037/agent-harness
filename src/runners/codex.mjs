@@ -127,12 +127,13 @@ export async function runCodex({
   return out;
 }
 
-/** Codex needs the schema as a file; write it once per run. */
+/** Refresh saved schemas when a resumed run uses a newer report contract. */
 export function writeSchemaFile(dir, name, schema) {
   const file = path.join(dir, `${name}.schema.json`);
-  if (!fs.existsSync(file)) {
+  const content = JSON.stringify(schema, null, 2);
+  if (!fs.existsSync(file) || fs.readFileSync(file, 'utf8') !== content) {
     fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(file, JSON.stringify(schema, null, 2));
+    fs.writeFileSync(file, content);
   }
   return file;
 }
