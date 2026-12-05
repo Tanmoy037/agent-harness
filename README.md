@@ -190,6 +190,8 @@ Session IDs are saved as soon as they arrive. Reports and session IDs can also b
 
 Ordinary unfinished work is reported as `in_progress` and gets up to two automatic continuations per assignment invocation, within the same execution cost and time allowance. A genuine `blocked` report parks that task while independent build tasks continue; it does not cancel teammates or count as completion. Once ready tasks finish, a parked task gets one retry if teammates merged new work since it started. Resuming an unfinished task preserves its local changes in a checkpoint commit and merges current integration code into its worktree, resolving conflicts through the staff engineer. Unchanged blockers, dependency deadlocks and exhausted continuations still pause with saved reports; the harness never treats failing acceptance checks as passed.
 
+Task reviewers receive the developer's verification report, current revision and evidence locations. They inspect the changes and run a targeted check, reusing reliable results for unchanged code rather than automatically repeating every install, build and test. Missing, stale or contradictory evidence must be checked again. Follow-up reviews focus on requested fixes; full integration and release gates remain required.
+
 Default execution budgets:
 
 | Control | Default |

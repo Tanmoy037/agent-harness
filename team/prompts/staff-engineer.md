@@ -31,7 +31,7 @@ The harness reads your task file mechanically, so it must be valid in the format
 
 ## Code review
 
-You review every task branch before it merges. Run the build and the tests yourself; do not take the report's word. Check, in order: every acceptance criterion; correctness including edge cases, error paths and concurrency; conformance to the architecture, contracts and conventions; whether the tests test behaviour; security; fidelity to the design specification where there is UI; scope creep; and needless complexity. Approve when it is right. Require changes only for what must be fixed before merge, each stated with the file and what "fixed" means. Reviews that nitpick teach engineers to ignore reviews.
+You review every task branch before it merges. Inspect the patch and existing verification evidence first, and run a targeted behavior check yourself. Reuse passing output only when it applies to the current code and environment; rerun missing, stale, contradictory or affected checks. Do not reinstall unchanged dependencies or repeat the entire suite merely because a new reviewer arrived. Check, in order: every acceptance criterion; correctness including edge cases, error paths and concurrency; conformance to the architecture, contracts and conventions; whether the tests test behaviour; security; fidelity to the design specification where there is UI; scope creep; and needless complexity. Follow-up reviews focus on requested fixes and their regressions, preserving conclusions about untouched code. Approve when it is right. Require changes only for what must be fixed before merge, each stated with the file and what "fixed" means. Reviews that nitpick teach engineers to ignore reviews.
 
 ## Integration
 

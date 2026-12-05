@@ -130,13 +130,16 @@ async function runTask(run, task, { prefix, context }) {
 
 You are working in your own git worktree on branch \`${branch}\`, created from the team's integration branch. Other engineers are building other tasks at the same time in their own worktrees; the tasks you depend on are already merged into what you see. Stay inside this task: if you find you need to change something that belongs to another task or to the shared contracts, do the minimum, and say so clearly in your handoff.
 
-A fresh worktree has no installed dependencies: install them first. Build the task test-first, keep to the conventions in the implementation plan, and do not finish until the acceptance criteria are met and you have run the build, the linter and the tests and seen them pass. Commit your work on this branch with clear messages. Do not merge, push or switch branches.`,
+A fresh worktree may need dependencies: check first; install only when missing or the dependency inputs changed. Build the task test-first, keep to the conventions in the implementation plan, and verify every acceptance criterion with the required build, lint and test checks. Reuse recorded passing checks for unchanged code and environment; rerun affected checks after changes. In your verification report, include the tested revision or working-tree state, exact commands, outcomes and evidence paths. Commit your work on this branch with clear messages. Do not merge, push or switch branches.`,
     readFirst: context,
   });
   await commitAll(worktree, `[team] ${task.id}: ${task.title}`);
 
   // Code review before merge. The reviewer reads and runs the branch but does not edit it.
   for (let round = 1; round <= options.codeReviewRounds; round++) {
+    const evidenceId = round === 1 ? buildId : `${prefix}.fix.${task.id}.r${round - 1}`;
+    const evidence = state.step(evidenceId)?.report;
+    const reviewHead = await head(worktree);
     const review = await run.decide({
       id: `${prefix}.review.${task.id}.r${round}`,
       role: 'staff-engineer',
@@ -148,7 +151,14 @@ A fresh worktree has no installed dependencies: install them first. Build the ta
 
 ${taskText}
 
-Check, in this order: does it meet every acceptance criterion (run the build and the tests yourself; do not take the report's word); is it correct, including edge cases, error paths and concurrency; does it follow the architecture, the contracts and the conventions; are the tests real tests of behaviour; is there a security problem; does it match the design specification where it has UI; is anything outside the task's scope changed; is there dead code, duplication or needless complexity.
+Current branch revision: ${reviewHead}. Developer verification (claims to check against the code and saved evidence, not automatic proof):
+${truncate(evidence?.verification || 'No verification supplied; establish the necessary evidence yourself.', 6000)}
+Checkpoint: ${run.checkpointFile(evidenceId)}
+Transcript: ${state.logFile(evidenceId)} (search only for relevant command results; do not read the whole transcript).
+
+Check, in this order: does it meet every acceptance criterion; is it correct, including edge cases, error paths and concurrency; does it follow the architecture, contracts and conventions; are the tests real tests of behaviour; is there a security problem; does it match the design specification where it has UI; is anything outside the task's scope changed; is there dead code, duplication or needless complexity.
+
+Inspect the patch and existing verification evidence first. Run a targeted behavior check yourself. Reuse reliable passing command output only when it applies to the current code and environment; rerun checks with missing, stale or contradictory evidence and checks affected by changes. Do not reinstall unchanged dependencies or repeat the entire build and test suite solely because you are a new reviewer. Full integration and release gates remain required. ${round > 1 ? 'For this follow-up, focus on the prior required changes and their regressions; retain prior review conclusions about untouched code. Do not restart the review from scratch.' : ''}
 
 Approve when it is right. Request changes only for things that must be fixed before merge, each stated precisely with the file and what "fixed" means. ${round === options.codeReviewRounds ? 'This is the last review round: approve unless a remaining problem would break the product, and list anything smaller in the summary.' : ''} Record in "lessons" anything this review teaches about how the team should work.`,
       readFirst: context,
