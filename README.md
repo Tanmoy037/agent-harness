@@ -11,7 +11,7 @@ Engineers who map a codebase before touching it. QA, security and platform who s
 ![Roles](https://img.shields.io/badge/roles-13-4f46e5)
 ![Skills](https://img.shields.io/badge/skills-191-0ea5e9)
 ![Engines](https://img.shields.io/badge/engines-Codex%20%2B%20Claude-111827)
-![Tests](https://img.shields.io/badge/tests-29%20passing-16a34a)
+![Tests](https://img.shields.io/badge/tests-32%20passing-16a34a)
 
 </div>
 
@@ -138,7 +138,7 @@ flowchart LR
 | 9 | **Release** | Delivery pipeline, deployment security review, go / no-go, your approval, deploy, live smoke test. |
 | 10 | **Retrospective** | The director turns what happened into lessons the team keeps. |
 
-The work happens on a branch named `harness/<run-id>`, so your own branch is never touched. The team's documents are written to `docs/`, or to `docs/team/` when the product already has a `docs` folder.
+The work happens on a branch named `harness/<run-id>`, so your own branch is never touched. Task worktrees use separate branches named `harness-tasks/<run-id>/<phase>/<task-id>` to avoid Git ref collisions. Resuming an older run reuses any existing task branches and worktrees. The team's documents are written to `docs/`, or to `docs/team/` when the product already has a `docs` folder.
 
 ---
 

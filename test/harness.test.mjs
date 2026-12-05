@@ -274,6 +274,7 @@ test('full pipeline on a new product with stand-in agents', () => {
   assert.equal(git(dir, 'status', '--porcelain'), '', 'everything is committed');
   assert.equal(git(dir, 'worktree', 'list').split('\n').length, 1, 'task worktrees are removed');
   assert.equal(git(dir, 'branch', '--list', 'harness/*'), '', 'merged task branches are deleted');
+  assert.equal(git(dir, 'branch', '--list', 'harness-tasks/*'), '', 'new task refs are cleaned up');
   assert.ok(memory.list('role', { role: 'senior-engineer' }).some((l) => /empty state/.test(l.lesson)), 'the retrospective stored a lesson');
   assert.ok(memory.readMetrics().some((m) => m.status === 'done' && m.verifyRounds === 2));
   const repeated = harness(['run', 'Build a tiny invoicing app', '--project', dir, '--defaults', '--no-interactive', '--quiet']);
@@ -584,4 +585,70 @@ test('run IDs do not collide when the same request is created in the same second
   const a = RunState.create(dir, input);
   const b = RunState.create(dir, input);
   assert.notEqual(a.id, b.id);
+});
+
+test('an existing run resumes from architecture into task worktrees without branch collisions', () => {
+  const dir = tmp('existing-build');
+  fs.mkdirSync(path.join(dir, 'src'));
+  for (let i = 0; i < 12; i++) fs.writeFileSync(path.join(dir, 'src', `original${i}.js`), `export const value = ${i};\n`);
+  git(dir, 'init', '-q', '-b', 'main');
+  git(dir, 'add', '-A');
+  git(dir, 'commit', '-qm', 'Existing product');
+  const main = git(dir, 'rev-parse', 'main');
+  const prepared = harness(['run', 'Add export', '--project', dir, '--defaults', '--approvals', 'autonomous', '--business', 'false', '--no-interactive', '--quiet', '--until', 'architecture']);
+  assert.equal(prepared.status, 0, prepared.stdout + prepared.stderr);
+  const branch = git(dir, 'branch', '--show-current');
+  assert.match(branch, /^harness\//);
+  const file = path.join(dir, '.harness', 'runs', branch.slice('harness/'.length), 'state.json');
+  const before = JSON.parse(fs.readFileSync(file));
+  const resumed = harness(['resume', '--project', dir, '--no-interactive', '--quiet', '--until', 'build']);
+  assert.equal(resumed.status, 0, resumed.stdout + resumed.stderr);
+  assert.match(resumed.stdout, /Merged scaffold/);
+  assert.equal(git(dir, 'branch', '--show-current'), branch);
+  assert.equal(git(dir, 'rev-parse', 'main'), main);
+  const after = JSON.parse(fs.readFileSync(file));
+  assert.deepEqual(after.steps['architecture.design'], before.steps['architecture.design']);
+  assert.deepEqual(new Set(after.values['build.merged']), new Set(['scaffold', 'feature-a', 'feature-b']));
+  assert.equal(git(dir, 'worktree', 'list').split('\n').length, 1);
+  assert.equal(git(dir, 'branch', '--list', 'harness-tasks/*'), '');
+});
+
+test('resuming legacy task branches preserves work with or without their original worktree', async () => {
+  const { runTasks } = await import('../src/phases/build.mjs');
+  const { runFake } = await import('../src/runners/fake.mjs');
+  for (const keepWorktree of [true, false]) {
+    const run = testRun('legacy-task');
+    const dir = run.projectDir;
+    git(dir, 'init', '-q', '-b', 'main');
+    await gitlib.excludeLocally(dir, ['.harness/']);
+    git(dir, 'commit', '-qm', 'Baseline', '--allow-empty');
+    run.state.setStatus('running', { branch: 'main' });
+    const branch = `harness/${run.state.id}/scaffold`;
+    const worktree = path.join(dir, '.harness', 'worktrees', run.state.id, 'scaffold');
+    await gitlib.addWorktree(dir, worktree, branch, await gitlib.head(dir));
+    fs.writeFileSync(path.join(worktree, 'earlier-work.txt'), 'Keep this progress\n');
+    if (!keepWorktree) {
+      await gitlib.commitAll(worktree, 'Earlier progress');
+      git(dir, 'worktree', 'remove', worktree);
+    }
+    run.invoke = (spec, role, engine, prompt, { cwd }) => runFake({ spec, role, cwd, projectDir: dir });
+    await runTasks(run, [{ id: 'scaffold', title: 'Resume scaffold', description: 'Continue existing work', acceptance: 'Earlier work is kept', depends_on: [] }], { prefix: 'build' });
+    assert.equal(fs.readFileSync(path.join(dir, 'earlier-work.txt'), 'utf8'), 'Keep this progress\n');
+    assert.equal(await gitlib.branchExists(dir, branch), false);
+    assert.equal(git(dir, 'branch', '--list', 'harness-tasks/*'), '');
+    assert.equal(git(dir, 'worktree', 'list').split('\n').length, 1);
+  }
+});
+
+test('worktree setup reuses an empty failed-creation directory and rejects a wrong checkout', async () => {
+  const dir = tmp('worktree-retry');
+  git(dir, 'init', '-q', '-b', 'main');
+  git(dir, 'commit', '-qm', 'Baseline', '--allow-empty');
+  const worktree = path.join(tmp('worktree-parent'), 'task');
+  fs.mkdirSync(worktree);
+  await gitlib.addWorktree(dir, worktree, 'harness-tasks/run/build/task', await gitlib.head(dir));
+  fs.writeFileSync(path.join(worktree, 'partial.txt'), 'Uncommitted progress');
+  await gitlib.addWorktree(dir, worktree, 'harness-tasks/run/build/task', await gitlib.head(dir));
+  await assert.rejects(gitlib.addWorktree(dir, worktree, 'different-task', await gitlib.head(dir)), /expected branch different-task/);
+  assert.equal(fs.readFileSync(path.join(worktree, 'partial.txt'), 'utf8'), 'Uncommitted progress');
 });

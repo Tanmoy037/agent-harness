@@ -5,7 +5,7 @@ import { info, warn } from '../ui.mjs';
 import { CODE_REVIEW } from '../schemas.mjs';
 import { getRole, resolveEngine } from '../team.mjs';
 import { harnessDir } from '../state.mjs';
-import { addWorktree, removeWorktree, mergeBranch, mergeInProgress, abortMerge, commitAll, head, git } from '../git.mjs';
+import { addWorktree, removeWorktree, mergeBranch, mergeInProgress, abortMerge, commitAll, head, git, branchExists } from '../git.mjs';
 
 /**
  * Build: senior engineers execute the task graph in parallel, each in its own git
@@ -52,9 +52,16 @@ async function runTask(run, task, { prefix, context }) {
   let owner = task.owner && run.team.roles[task.owner] ? task.owner : 'senior-engineer';
   if (resolveEngine(run.team, getRole(run.team, owner), run.modes).kind !== 'claude' || owner === 'director') owner = 'senior-engineer';
 
-  const branch = `harness/${state.id}/${task.id}`;
+  // Git cannot store a branch and another branch beneath the same ref path.
+  // The integration branch is harness/<run>; task refs need a separate namespace.
+  // Keep existing legacy task branches when resuming an older greenfield run.
+  let branch = `harness-tasks/${state.id}/${prefix}/${task.id}`;
+  const legacyBranch = `harness/${state.id}/${task.id}`;
   const worktree = path.join(harnessDir(projectDir), 'worktrees', state.id, task.id);
-  await run.gitLock.run(async () => addWorktree(projectDir, worktree, branch, await head(projectDir)));
+  await run.gitLock.run(async () => {
+    if (await branchExists(projectDir, legacyBranch)) branch = legacyBranch;
+    await addWorktree(projectDir, worktree, branch, await head(projectDir));
+  });
 
   const taskText = [
     `Task ${task.id}: ${task.title}`,

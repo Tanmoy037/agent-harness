@@ -122,7 +122,16 @@ export async function branchExists(dir, name) {
 
 export async function addWorktree(repoDir, worktreeDir, branch, base) {
   fs.mkdirSync(path.dirname(worktreeDir), { recursive: true });
-  if (fs.existsSync(worktreeDir)) return; // resumed run: the worktree is already there
+  if (fs.existsSync(worktreeDir)) {
+    const root = await git(worktreeDir, ['rev-parse', '--show-toplevel']);
+    if (root.ok && fs.realpathSync(root.stdout) === fs.realpathSync(worktreeDir)) {
+      const actual = await currentBranch(worktreeDir);
+      if (actual !== branch) throw new Error(`Cannot resume worktree ${worktreeDir}: expected branch ${branch}, found ${actual}. Existing files were left untouched.`);
+      return; // resumed run: preserve the existing checkout, including uncommitted work
+    }
+    if (fs.readdirSync(worktreeDir).length) throw new Error(`Cannot create worktree at non-empty directory ${worktreeDir}; existing files were left untouched.`);
+    // A failed worktree creation may leave an empty directory. Git can reuse it.
+  }
   if (await branchExists(repoDir, branch)) await must(repoDir, ['worktree', 'add', '-q', worktreeDir, branch]);
   else await must(repoDir, ['worktree', 'add', '-q', '-b', branch, worktreeDir, base]);
 }
